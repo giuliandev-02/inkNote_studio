@@ -3,6 +3,10 @@ import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SYNC_MODE_BIDIRECTIONAL,
+  SYNC_MODE_PULL_CLOUD,
+  chunkArray,
+  runWithConcurrency,
   sanitizeToolbarSettingsForCloud,
   sanitizeCloudFolderPayload,
   sanitizeCloudNotebookPayload,
@@ -15,6 +19,7 @@ import {
   loadLocalTombstones,
   recordLocalDeletion,
   clearLocalDeletion,
+  clearAllLocalTombstones,
   loadUserSyncState,
   saveUserSyncState,
   loadDailySyncUsage,
@@ -409,3 +414,134 @@ test('resolveConflictBulkChoice identifies uniform keep_local or use_cloud and r
     null
   );
 });
+
+test('chunkArray splits arrays into bounded slices safely', () => {
+  assert.deepEqual(chunkArray([], 400), []);
+  assert.deepEqual(chunkArray([1, 2, 3, 4], 2), [[1, 2], [3, 4]]);
+  assert.deepEqual(chunkArray([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunkArray([1, 2], 0), [[1], [2]]);
+});
+
+test('runWithConcurrency caps parallelism, preserves result order, propagates errors, and respects AbortSignal', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const results = await runWithConcurrency([10, 20, 30, 40, 50], 2, async (item, idx) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(r => setTimeout(r, (5 - idx) * 2));
+    active -= 1;
+    return item * 2;
+  });
+  assert.equal(maxActive, 2);
+  assert.deepEqual(results, [20, 40, 60, 80, 100]);
+
+  await assert.rejects(
+    () => runWithConcurrency([1, 2, 3], 2, async (x) => {
+      if (x === 2) throw new Error('boom');
+      return x;
+    }),
+    /boom/
+  );
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => runWithConcurrency([1, 2], 2, async () => 1, {
+      signal: ac.signal,
+      onAbort: () => new Error('custom_abort')
+    }),
+    /custom_abort/
+  );
+});
+
+test('clearAllLocalTombstones clears only the specified user tombstones', () => {
+  const storage = createMemoryStorage();
+  recordLocalDeletion('notebooks', 'nb_a', 1700000001000, 'uid_1', storage);
+  recordLocalDeletion('folders', 'fl_a', 1700000002000, 'uid_1', storage);
+  recordLocalDeletion('notebooks', 'nb_b', 1700000003000, 'uid_2', storage);
+
+  const cleared = clearAllLocalTombstones('uid_1', storage);
+  assert.deepEqual(cleared, { foldersCleared: 1, notebooksCleared: 1 });
+  assert.deepEqual(loadLocalTombstones('uid_1', storage), { folders: {}, notebooks: {} });
+  assert.equal(loadLocalTombstones('uid_2', storage).notebooks.nb_b, 1700000003000);
+});
+
+test('reconcileSyncSets in pull_cloud mode restores deleted cloud items, preserves local drafts, and never deletes cloud', () => {
+  const t1 = Date.parse('2026-11-10T10:00:00.000Z');
+  const t2 = Date.parse('2026-11-10T11:00:00.000Z');
+  const t3 = Date.parse('2026-11-10T12:00:00.000Z');
+
+  const sigSame = computeNotebookMetaSignature({ id: 'nb_synced', title: 'Uguale' });
+
+  const actions = reconcileSyncSets({
+    mode: SYNC_MODE_PULL_CLOUD,
+    localItems: [
+      { id: 'nb_local_only', title: 'Bozza solo locale', updatedAt: new Date(t2).toISOString() },
+      { id: 'nb_synced', title: 'Uguale', updatedAt: new Date(t1).toISOString() },
+      { id: 'nb_local_edited', title: 'Modificato qui', updatedAt: new Date(t3).toISOString() },
+      { id: 'nb_cloud_del', title: 'Presente qui ma deleted cloud', updatedAt: new Date(t2).toISOString() },
+      { id: 'nb_first_diverged', title: 'Locale diverso', updatedAt: new Date(t1).toISOString() }
+    ],
+    cloudItems: [
+      { id: 'nb_deleted_locally', title: 'Nel cloud ma eliminato in locale', deleted: false, clientUpdatedAt: new Date(t1).toISOString(), updatedAt: t1 },
+      { id: 'nb_cloud_only', title: 'Solo cloud', deleted: false, clientUpdatedAt: new Date(t2).toISOString(), updatedAt: t2 },
+      { id: 'nb_synced', title: 'Uguale', deleted: false, clientUpdatedAt: new Date(t1).toISOString(), updatedAt: t1 },
+      { id: 'nb_local_edited', title: 'Versione cloud', deleted: false, clientUpdatedAt: new Date(t1).toISOString(), updatedAt: t1 },
+      { id: 'nb_cloud_del', title: 'Eliminato', deleted: true, clientUpdatedAt: new Date(t2).toISOString(), updatedAt: t2 },
+      { id: 'nb_both_deleted', title: 'Eliminato ovunque', deleted: true, clientUpdatedAt: new Date(t2).toISOString(), updatedAt: t2 },
+      { id: 'nb_first_diverged', title: 'Cloud diverso', deleted: false, clientUpdatedAt: new Date(t2).toISOString(), updatedAt: t2 }
+    ],
+    localTombstones: {
+      nb_deleted_locally: t2,
+      nb_both_deleted: t2,
+      nb_cloud_del: t2,
+      nb_stale: t1
+    },
+    lastSyncMap: {
+      nb_synced: { localUpdatedMs: t1, cloudServerUpdatedMs: t1, localMetaSignature: sigSame, cloudMetaSignature: sigSame },
+      nb_local_edited: { localUpdatedMs: t1, cloudServerUpdatedMs: t1 },
+      nb_deleted_locally: { localUpdatedMs: t1, cloudServerUpdatedMs: t1 }
+    },
+    getLocalSignature: computeNotebookMetaSignature,
+    getCloudSignature: computeNotebookMetaSignature
+  });
+
+  const byId = new Map(actions.map(a => [a.id, a]));
+  assert.equal(byId.get('nb_local_only').action, 'noop');
+  assert.equal(byId.get('nb_local_only').reason, 'pull_cloud_keep_local_only');
+
+  assert.equal(byId.get('nb_deleted_locally').action, 'download');
+  assert.equal(byId.get('nb_deleted_locally').clearTombstone, true);
+  assert.equal(byId.get('nb_deleted_locally').reason, 'pull_cloud_restore');
+
+  assert.equal(byId.get('nb_cloud_only').action, 'download');
+
+  assert.equal(byId.get('nb_synced').action, 'noop');
+  assert.equal(byId.get('nb_synced').reason, 'in_sync');
+
+  assert.equal(byId.get('nb_local_edited').action, 'download');
+  assert.equal(byId.get('nb_local_edited').reason, 'pull_cloud_overwrite');
+
+  assert.equal(byId.get('nb_cloud_del').action, 'noop');
+  assert.equal(byId.get('nb_cloud_del').clearTombstone, true);
+
+  assert.equal(byId.get('nb_both_deleted').action, 'noop');
+  assert.equal(byId.get('nb_both_deleted').clearTombstone, true);
+
+  assert.equal(byId.get('nb_first_diverged').action, 'download');
+  assert.equal(byId.get('nb_first_diverged').reason, 'pull_cloud_overwrite');
+
+  assert.equal(byId.get('nb_stale').action, 'noop');
+  assert.equal(byId.get('nb_stale').clearTombstone, true);
+
+  // Confirm bidirectional mode stays unchanged on default
+  const bidir = reconcileSyncSets({
+    mode: SYNC_MODE_BIDIRECTIONAL,
+    localItems: [],
+    cloudItems: [{ id: 'nb_deleted_locally', deleted: false, clientUpdatedAt: new Date(t1).toISOString(), updatedAt: t1 }],
+    localTombstones: { nb_deleted_locally: t2 },
+    lastSyncMap: { nb_deleted_locally: { localUpdatedMs: t1, cloudServerUpdatedMs: t1 } }
+  });
+  assert.equal(bidir[0].action, 'delete_cloud');
+});
+

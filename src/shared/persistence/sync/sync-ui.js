@@ -27,6 +27,8 @@ import {
 } from './sync-cloud.js';
 import { formatFirestoreErrorMessage, formatAuthErrorMessage } from '../../auth/firebase-config-helpers.js';
 import {
+  SYNC_MODE_BIDIRECTIONAL,
+  SYNC_MODE_PULL_CLOUD,
   formatBytesCompact,
   formatSyncTimestampIt,
   loadUserSyncState,
@@ -282,8 +284,33 @@ function _renderModalBody() {
     : overview?.cloudFoldersCount;
   const hasKnownCloudCounts = Number.isFinite(knownCloudNb);
 
+  const pendingTombstonesCount = Number(overview?.pendingTombstonesCount) || 0;
+  let tombstoneWarningBanner = '';
+  if (firestoreAvailable && isSignedIn && pendingTombstonesCount > 0) {
+    tombstoneWarningBanner = `
+      <div class="rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/35 p-3.5 text-xs text-amber-950 dark:text-amber-100 space-y-2.5">
+        <div class="space-y-1">
+          <p class="font-semibold">
+            ${pendingTombstonesCount} ${pendingTombstonesCount === 1 ? 'eliminazione locale in attesa' : 'eliminazioni locali in attesa'}
+          </p>
+          <p class="leading-relaxed text-amber-900/90 dark:text-amber-200">
+            Avviando la sincronizzazione normale verranno rimossi anche dal cloud ${pendingTombstonesCount === 1 ? 'l’elemento eliminato localmente' : 'gli elementi eliminati localmente'}. Se li hai eliminati per riscaricare la copia online, usa il ripristino qui sotto.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-sync-pull-cloud ${!overview || syncing ? 'disabled' : ''}
+            style="touch-action: manipulation;"
+            class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white shadow-xs transition cursor-pointer">
+            Ripristina dal cloud e annulla eliminazioni
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   let cloudStatusBanner = '';
   if (firestoreAvailable && isSignedIn) {
+    const showSecondaryPullBtn = pendingTombstonesCount === 0;
     if (checkingCloud) {
       cloudStatusBanner = `
         <div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
@@ -304,19 +331,37 @@ function _renderModalBody() {
         ? ` · agg. ${formatSyncTimestampIt(cloudInventory.latestCloudUpdatedMs)}`
         : '';
       cloudStatusBanner = !hasDeviceSynced ? `
-        <div class="rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/90 dark:bg-sky-950/35 p-3.5 text-xs text-sky-900 dark:text-sky-100 space-y-1">
+        <div class="rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/90 dark:bg-sky-950/35 p-3.5 text-xs text-sky-900 dark:text-sky-100 space-y-2">
           <div class="flex items-center justify-between gap-2">
             <p class="font-semibold">Copia online trovata su questo account</p>
             <button type="button" data-sync-recheck class="text-[11px] font-semibold underline text-sky-700 dark:text-sky-300 shrink-0 cursor-pointer">Aggiorna</button>
           </div>
           <p class="leading-relaxed text-sky-800 dark:text-sky-200">
-            Nel cloud sono già salvati <strong>${escapeHtml(cloudSummaryText)}</strong>${escapeHtml(latestOnlineText)}. Questo dispositivo non è ancora stato sincronizzato: premi <strong>Avvia sincronizzazione ora</strong> per scaricare e allineare i dati.
+            Nel cloud sono già salvati <strong>${escapeHtml(cloudSummaryText)}</strong>${escapeHtml(latestOnlineText)}. Questo dispositivo non è ancora stato sincronizzato: premi <strong>Avvia sincronizzazione ora</strong> per allineare i dati.
           </p>
+          ${showSecondaryPullBtn ? `
+            <div class="pt-0.5">
+              <button type="button" data-sync-pull-cloud ${!overview || syncing ? 'disabled' : ''}
+                style="touch-action: manipulation;"
+                class="px-3 py-1.5 rounded-lg text-[11px] font-semibold border border-sky-300 dark:border-sky-700 text-sky-800 dark:text-sky-200 hover:bg-sky-100/80 dark:hover:bg-sky-900/50 disabled:opacity-60 transition cursor-pointer">
+                Scarica tutto dal cloud (senza caricare)
+              </button>
+            </div>
+          ` : ''}
         </div>
       ` : `
-        <div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 flex items-center justify-between gap-2">
+        <div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
           <span>Copia nel cloud: <strong class="text-slate-900 dark:text-white">${escapeHtml(cloudSummaryText)}</strong>${escapeHtml(latestOnlineText)}</span>
-          <button type="button" data-sync-recheck class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer">Verifica cloud</button>
+          <div class="flex items-center gap-3 shrink-0">
+            ${showSecondaryPullBtn ? `
+              <button type="button" data-sync-pull-cloud ${!overview || syncing ? 'disabled' : ''}
+                style="touch-action: manipulation;"
+                class="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline disabled:opacity-60 cursor-pointer">
+                Scarica tutto dal cloud
+              </button>
+            ` : ''}
+            <button type="button" data-sync-recheck class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">Verifica cloud</button>
+          </div>
         </div>
       `;
     } else if (cloudInventory && !cloudInventory.hasCloudData) {
@@ -329,6 +374,22 @@ function _renderModalBody() {
           <p class="leading-relaxed">
             Questo account non ha ancora quaderni online. Premi <strong>Avvia sincronizzazione ora</strong> per caricare sul cloud l’archivio di questo dispositivo.
           </p>
+        </div>
+      `;
+    } else if (hasDeviceSynced) {
+      cloudStatusBanner = `
+        <div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+          <span>Stato remoto</span>
+          <div class="flex items-center gap-3 shrink-0">
+            ${showSecondaryPullBtn ? `
+              <button type="button" data-sync-pull-cloud ${!overview || syncing ? 'disabled' : ''}
+                style="touch-action: manipulation;"
+                class="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline disabled:opacity-60 cursor-pointer">
+                Scarica tutto dal cloud
+              </button>
+            ` : ''}
+            <button type="button" data-sync-recheck class="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">Verifica cloud</button>
+          </div>
         </div>
       `;
     }
@@ -405,12 +466,9 @@ function _renderModalBody() {
             <span class="font-semibold text-slate-800 dark:text-slate-200">${escapeHtml(lastSyncLabel)}</span>
           </div>
         </div>
-        ${overview?.pendingTombstonesCount > 0 ? `
-          <p class="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
-            ${overview.pendingTombstonesCount} ${overview.pendingTombstonesCount === 1 ? 'eliminazione locale in attesa' : 'eliminazioni locali in attesa'} di allineamento al prossimo sync.
-          </p>
-        ` : ''}
       </div>
+
+      ${tombstoneWarningBanner}
 
       ${cloudStatusBanner}
 
@@ -463,7 +521,7 @@ function _renderModalBody() {
 
       ${result && !syncing ? `
         <div class="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/30 p-3.5 text-xs text-emerald-900 dark:text-emerald-200 space-y-1.5">
-          <p class="font-semibold">${result.abortedByUser ? 'Sincronizzazione annullata' : 'Sincronizzazione completata'}</p>
+          <p class="font-semibold">${result.abortedByUser ? 'Sincronizzazione annullata' : (_activeState.lastRunMode === SYNC_MODE_PULL_CLOUD ? 'Ripristino dal cloud completato' : 'Sincronizzazione completata')}</p>
           ${!result.abortedByUser ? `
             <p>${escapeHtml(_buildSummaryLines(result))}</p>
             <p class="text-[11px] text-emerald-700 dark:text-emerald-300">
@@ -525,7 +583,13 @@ function _renderModalBody() {
   });
 
   bodyEl.querySelector('[data-sync-start]')?.addEventListener('click', () => {
-    void _executeSyncFromModal();
+    void _executeSyncFromModal(SYNC_MODE_BIDIRECTIONAL);
+  });
+
+  bodyEl.querySelectorAll('[data-sync-pull-cloud]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void _executeSyncFromModal(SYNC_MODE_PULL_CLOUD);
+    });
   });
 }
 
@@ -693,19 +757,24 @@ function _renderConflictPicker() {
   });
 }
 
-async function _executeSyncFromModal() {
+async function _executeSyncFromModal(syncMode = SYNC_MODE_BIDIRECTIONAL) {
   if (!_activeState || _activeState.syncing || isCloudSyncRunning()) return;
+  const isPullCloud = syncMode === SYNC_MODE_PULL_CLOUD;
   const abortController = new AbortController();
   _activeState.syncing = true;
   _activeState.cancelling = false;
+  _activeState.lastRunMode = syncMode;
   _activeState.abortController = abortController;
   _activeState.errorInfo = null;
   _activeState.result = null;
-  _activeState.progressText = 'Preparazione sincronizzazione...';
+  _activeState.progressText = isPullCloud
+    ? 'Ripristino dal cloud in corso (sola lettura)...'
+    : 'Preparazione sincronizzazione...';
   _renderModalBody();
 
   try {
     const res = await runManualCloudSync({
+      mode: syncMode,
       signal: abortController.signal,
       onProgress: ({ label }) => {
         if (!_activeState) return;
@@ -774,7 +843,7 @@ async function _executeSyncFromModal() {
         await _notebookHandlers.openNotebook?.(res.openNotebookId);
         showToast('Quaderno aperto aggiornato dal cloud', '☁️');
       } else {
-        showToast('Sincronizzazione cloud completata', '☁️');
+        showToast(isPullCloud ? 'Dati ripristinati dal cloud' : 'Sincronizzazione cloud completata', '☁️');
       }
     }
   } catch (err) {
@@ -886,6 +955,7 @@ export async function openCloudSyncModal() {
     signingIn: false,
     syncing: false,
     cancelling: false,
+    lastRunMode: SYNC_MODE_BIDIRECTIONAL,
     abortController: null,
     progressText: '',
     result: null,

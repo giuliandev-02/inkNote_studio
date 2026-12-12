@@ -20,6 +20,56 @@ export const SYNC_VALID_SMOOTHING_ALGORITHMS = ['auto', 'hybrid', 'polynomial', 
 
 export const SYNC_MAX_PAGES_PER_NOTEBOOK = 500;
 export const SYNC_TIMESTAMP_TOLERANCE_MS = 1000;
+export const SYNC_MODE_BIDIRECTIONAL = 'bidirectional';
+export const SYNC_MODE_PULL_CLOUD = 'pull_cloud';
+
+export function chunkArray(items, chunkSize = 400) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Math.max(1, Math.floor(Number(chunkSize) || 1));
+  if (list.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < list.length; i += size) {
+    out.push(list.slice(i, i + size));
+  }
+  return out;
+}
+
+export async function runWithConcurrency(items, limit, workerFn, { signal = null, onAbort = null } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  if (typeof workerFn !== 'function') {
+    throw new TypeError('runWithConcurrency requires a workerFn function');
+  }
+  const abortThrow = () => {
+    if (typeof onAbort === 'function') throw onAbort();
+    const err = new Error('Operazione annullata');
+    err.name = 'AbortError';
+    throw err;
+  };
+  if (signal?.aborted) abortThrow();
+
+  const concurrency = Math.min(list.length, Math.max(1, Math.floor(Number(limit) || 1)));
+  const results = new Array(list.length);
+  let nextIdx = 0;
+  let firstErr = null;
+
+  async function _worker() {
+    while (!firstErr) {
+      if (signal?.aborted) abortThrow();
+      const idx = nextIdx++;
+      if (idx >= list.length) return;
+      try {
+        results[idx] = await workerFn(list[idx], idx);
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        throw err;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => _worker()));
+  return results;
+}
 
 const _ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -429,6 +479,7 @@ export function reconcileSyncSets({
   cloudItems = [],
   localTombstones = {},
   lastSyncMap = {},
+  mode = SYNC_MODE_BIDIRECTIONAL,
   getLocalUpdatedMs = (item) => parseSyncTimestampMs(item?.updatedAt || item?.lastEditAt || item?.createdAt),
   getCloudServerUpdatedMs = (item) => parseSyncTimestampMs(item?.updatedAt || item?.clientUpdatedAt || item?.lastEditAt),
   getCloudClientUpdatedMs = (item) => parseSyncTimestampMs(item?.clientUpdatedAt || item?.updatedAt || item?.lastEditAt),
@@ -436,6 +487,7 @@ export function reconcileSyncSets({
   getCloudSignature = () => '',
   toleranceMs = SYNC_TIMESTAMP_TOLERANCE_MS
 } = {}) {
+  const isPullCloudOnly = mode === SYNC_MODE_PULL_CLOUD;
   const localMap = new Map();
   for (const item of localItems) {
     if (item && item.id) localMap.set(item.id, item);
@@ -462,7 +514,14 @@ export function reconcileSyncSets({
     const cloudDeleted = !!cloud?.deleted;
 
     if (local && !cloud) {
-      actions.push({ id, action: 'upload', local, cloud: null, prev, reason: 'local_only' });
+      actions.push({
+        id,
+        action: isPullCloudOnly ? 'noop' : 'upload',
+        local,
+        cloud: null,
+        prev,
+        reason: isPullCloudOnly ? 'pull_cloud_keep_local_only' : 'local_only'
+      });
       continue;
     }
 
@@ -484,6 +543,19 @@ export function reconcileSyncSets({
           prev,
           clearTombstone: tombMs > 0,
           reason: 'both_deleted'
+        });
+        continue;
+      }
+
+      if (isPullCloudOnly) {
+        actions.push({
+          id,
+          action: 'download',
+          local: null,
+          cloud,
+          prev,
+          clearTombstone: tombMs > 0,
+          reason: tombMs > 0 ? 'pull_cloud_restore' : 'cloud_only'
         });
         continue;
       }
@@ -528,6 +600,18 @@ export function reconcileSyncSets({
     const cloudSig = getCloudSignature(cloud);
 
     if (cloudDeleted) {
+      if (isPullCloudOnly) {
+        actions.push({
+          id,
+          action: 'noop',
+          local,
+          cloud,
+          prev,
+          clearTombstone: tombMs > 0,
+          reason: 'pull_cloud_keep_local_on_cloud_deleted'
+        });
+        continue;
+      }
       if (prev) {
         const localTimeChanged = localMs > (prev.localUpdatedMs || 0) + toleranceMs;
         const localMetaChanged = Boolean(localSig && prev.localMetaSignature && localSig !== prev.localMetaSignature);
@@ -561,6 +645,38 @@ export function reconcileSyncSets({
           reason: 'local_exists_cloud_deleted'
         });
       }
+      continue;
+    }
+
+    if (isPullCloudOnly) {
+      const sameSig = Boolean(localSig && cloudSig && localSig === cloudSig);
+      const sameTime = Math.abs(localMs - cloudClientMs) <= toleranceMs;
+      let alreadyInSync = false;
+      if (prev) {
+        const localTimeChanged = localMs > (prev.localUpdatedMs || 0) + toleranceMs;
+        const localMetaChanged = Boolean(localSig && prev.localMetaSignature && localSig !== prev.localMetaSignature);
+        const cloudMetaChanged = Boolean(cloudSig && prev.cloudMetaSignature && cloudSig !== prev.cloudMetaSignature);
+        let cloudTimeChanged;
+        if (!prev.cloudServerUpdatedMs && prev.uploadedClientUpdatedAt) {
+          const expectedClientMs = parseSyncTimestampMs(prev.uploadedClientUpdatedAt);
+          cloudTimeChanged = Math.abs(cloudClientMs - expectedClientMs) > toleranceMs;
+        } else {
+          cloudTimeChanged = cloudServerMs > (prev.cloudServerUpdatedMs || 0) + toleranceMs;
+        }
+        alreadyInSync = !localTimeChanged && !localMetaChanged && !cloudTimeChanged && !cloudMetaChanged;
+      } else {
+        alreadyInSync = sameSig && sameTime;
+      }
+
+      actions.push({
+        id,
+        action: alreadyInSync ? 'noop' : 'download',
+        local,
+        cloud,
+        prev,
+        clearTombstone: tombMs > 0,
+        reason: alreadyInSync ? 'in_sync' : 'pull_cloud_overwrite'
+      });
       continue;
     }
 
@@ -688,6 +804,17 @@ export function clearLocalDeletion(kind, id, uid = '', storage = null) {
     delete data[kind][id];
     _saveLocalTombstones(uid, data, storage);
   }
+}
+
+export function clearAllLocalTombstones(uid = '', storage = null) {
+  if (!isValidCloudId(uid)) return { foldersCleared: 0, notebooksCleared: 0 };
+  const data = loadLocalTombstones(uid, storage);
+  const foldersCleared = Object.keys(data.folders || {}).length;
+  const notebooksCleared = Object.keys(data.notebooks || {}).length;
+  if (foldersCleared > 0 || notebooksCleared > 0) {
+    _saveLocalTombstones(uid, { folders: {}, notebooks: {} }, storage);
+  }
+  return { foldersCleared, notebooksCleared };
 }
 
 export function handleDbItemSavedEvent(detail, storage = null) {

@@ -2,17 +2,24 @@
 // NON modificare manualmente: viene rigenerato ad ogni `npm run build`.
 
 export const RELEASE_INFO = Object.freeze({
-  "version": "0.6.21",
-  "builtAt": "2026-12-12T13:59:08.671Z",
+  "version": "0.6.22",
+  "builtAt": "2026-12-12T14:13:16.471Z",
   "date": "2026-12-12",
   "currentNotes": [
-    "**Anteprima della punta più vicina allo stilo e senza vuoti tra un fotogramma e l'altro**: l'anteprima in tempo reale ora colma subito la distanza fino alla posizione reale della penna, resta attiva anche con stabilizzazione allo 0%, estende le previsioni di sistema troppo corte e frena automaticamente nelle curve strette e nei cambi di direzione delle lettere piccole.",
-    "**Confronto diretto con l'inchiostro delegato di sistema**: attivando l'inchiostro delegato dalle impostazioni, l'anteprima dell'app rimane attiva in parallelo anziché spegnersi, permettendo di confrontare direttamente sotto la punta la risposta dei due sistemi.",
-    "**Chiarezza nelle impostazioni di predizione**: disattivando *Predizione punta a schermo*, l'opzione *Predizione pre-contatto da hover* viene attenuata, bloccata e spiegata come dipendente, mantenendo memorizzata la preferenza per quando viene riattivata."
+    "**Sincronizzazione cloud molto più veloce**: caricamenti, scaricamenti e rimozioni dei quaderni e delle loro pagine procedono ora in gruppi paralleli anziché uno alla volta, riducendo drasticamente i tempi di attesa anche per quaderni ricchi di pagine e permettendo un annullamento immediato se richiesto.",
+    "**Ripristino sicuro dal cloud e avviso prima di eliminare online**: se elimini dei quaderni su questo dispositivo, la finestra di sincronizzazione ti avvisa chiaramente prima che il sync normale li rimuova anche dal cloud e offre l'opzione dedicata per riscaricare la copia online annullando le eliminazioni locali in sospeso (senza alterare i dati nel cloud né perdere eventuali nuovi quaderni creati solo su questo dispositivo)."
   ],
-  "notesSourceVersion": "0.6.21",
+  "notesSourceVersion": "0.6.22",
   "hasExactChangelog": true,
   "releases": [
+    {
+      "version": "0.6.22",
+      "date": "2026-12-12",
+      "items": [
+        "**Sincronizzazione cloud molto più veloce**: caricamenti, scaricamenti e rimozioni dei quaderni e delle loro pagine procedono ora in gruppi paralleli anziché uno alla volta, riducendo drasticamente i tempi di attesa anche per quaderni ricchi di pagine e permettendo un annullamento immediato se richiesto.",
+        "**Ripristino sicuro dal cloud e avviso prima di eliminare online**: se elimini dei quaderni su questo dispositivo, la finestra di sincronizzazione ti avvisa chiaramente prima che il sync normale li rimuova anche dal cloud e offre l'opzione dedicata per riscaricare la copia online annullando le eliminazioni locali in sospeso (senza alterare i dati nel cloud né perdere eventuali nuovi quaderni creati solo su questo dispositivo)."
+      ]
+    },
     {
       "version": "0.6.21",
       "date": "2026-12-12",

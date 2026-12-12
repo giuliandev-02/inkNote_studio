@@ -16,7 +16,7 @@ import {
   getDocs,
   setDoc,
   updateDoc,
-  deleteDoc,
+  writeBatch,
   query,
   where,
   serverTimestamp
@@ -47,6 +47,10 @@ import {
 } from '../serialization-cloud.js';
 import { generatePageId } from '../../core/helpers.js';
 import {
+  SYNC_MODE_BIDIRECTIONAL,
+  SYNC_MODE_PULL_CLOUD,
+  chunkArray,
+  runWithConcurrency,
   sanitizeCloudFolderPayload,
   sanitizeCloudNotebookPayload,
   sanitizeToolbarSettingsForCloud,
@@ -61,6 +65,7 @@ import {
   parseSyncTimestampMs,
   loadLocalTombstones,
   clearLocalDeletion,
+  clearAllLocalTombstones,
   loadUserSyncState,
   saveUserSyncState,
   loadDailySyncUsage,
@@ -69,6 +74,11 @@ import {
   summarizeCloudInventory
 } from './sync-helpers.js';
 import { broadcastTabEvent } from '../../core/tab-sync.js';
+
+const FIRESTORE_DELETE_BATCH_SIZE = 400;
+const SYNC_PAGE_CONCURRENCY = 4;
+const SYNC_NOTEBOOK_CONCURRENCY = 2;
+const SYNC_LIST_CONCURRENCY = 6;
 
 let _syncInFlight = null;
 
@@ -131,19 +141,26 @@ async function _listOwnerCollectionDocs(pathSegments, ownerUid, pathLabel, stats
   }
 }
 
-async function _deleteChunkRange(uid, nbId, pageId, fromIndex, toIndexExclusive, stats) {
-  for (let idx = fromIndex; idx < toIndexExclusive; idx++) {
-    const path = `users/${uid}/sync_notebooks/${nbId}/pages/${pageId}/chunks/${idx}`;
+async function _commitBatchedDeletes(deleteItems, stats, signal = null) {
+  if (!Array.isArray(deleteItems) || deleteItems.length === 0) return;
+  const batches = chunkArray(deleteItems, FIRESTORE_DELETE_BATCH_SIZE);
+  for (const slice of batches) {
+    _throwIfAborted(signal);
+    const batch = writeBatch(db);
+    for (const item of slice) {
+      batch.delete(item.ref);
+    }
     try {
-      await deleteDoc(doc(db, 'users', uid, 'sync_notebooks', nbId, 'pages', pageId, 'chunks', String(idx)));
-      stats.writesApprox += 1;
+      await batch.commit();
+      if (stats) stats.writesApprox += slice.length;
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
+      handleFirestoreError(err, OperationType.DELETE, slice[0]?.path || '');
     }
   }
 }
 
-async function _deleteAllChunksOfPage(uid, nbId, pageId, stats) {
+async function _collectPageChunkDeleteItems(uid, nbId, pageId, stats, signal = null) {
+  _throwIfAborted(signal);
   const pathLabel = `users/${uid}/sync_notebooks/${nbId}/pages/${pageId}/chunks`;
   const chunks = await _listOwnerCollectionDocs(
     ['users', uid, 'sync_notebooks', nbId, 'pages', pageId, 'chunks'],
@@ -151,15 +168,26 @@ async function _deleteAllChunksOfPage(uid, nbId, pageId, stats) {
     pathLabel,
     stats
   );
-  for (const ch of chunks) {
-    const chPath = `${pathLabel}/${ch.id}`;
-    try {
-      await deleteDoc(doc(db, 'users', uid, 'sync_notebooks', nbId, 'pages', pageId, 'chunks', ch.id));
-      stats.writesApprox += 1;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, chPath);
-    }
+  return chunks.map((ch) => ({
+    ref: doc(db, 'users', uid, 'sync_notebooks', nbId, 'pages', pageId, 'chunks', ch.id),
+    path: `${pathLabel}/${ch.id}`
+  }));
+}
+
+async function _deleteChunkRange(uid, nbId, pageId, fromIndex, toIndexExclusive, stats, signal = null) {
+  const deleteItems = [];
+  for (let idx = fromIndex; idx < toIndexExclusive; idx++) {
+    deleteItems.push({
+      ref: doc(db, 'users', uid, 'sync_notebooks', nbId, 'pages', pageId, 'chunks', String(idx)),
+      path: `users/${uid}/sync_notebooks/${nbId}/pages/${pageId}/chunks/${idx}`
+    });
   }
+  await _commitBatchedDeletes(deleteItems, stats, signal);
+}
+
+async function _deleteAllChunksOfPage(uid, nbId, pageId, stats, signal = null) {
+  const deleteItems = await _collectPageChunkDeleteItems(uid, nbId, pageId, stats, signal);
+  await _commitBatchedDeletes(deleteItems, stats, signal);
 }
 
 async function _uploadNotebookToCloud({
@@ -223,224 +251,262 @@ async function _uploadNotebookToCloud({
 
   const pageOrderSet = new Set(sanitizedMeta.pageOrder);
   const pages = Array.isArray(fullNb.pages) ? fullNb.pages : [];
+  const activePages = [];
+  for (let i = 0; i < pages.length; i++) {
+    const p = pages[i];
+    if (p && p.pageId && pageOrderSet.has(p.pageId)) {
+      activePages.push({ index: i, page: p });
+    }
+  }
+
   const nextPageHashes = {};
   const uploadedNewPageIds = [];
+  let completedPages = 0;
 
   try {
-    for (let i = 0; i < pages.length; i++) {
-    _throwIfAborted(signal);
-    const p = pages[i];
-    if (!p || !p.pageId || !pageOrderSet.has(p.pageId)) continue;
-    const pageId = p.pageId;
-    const pagePath = `${pagesPathLabel}/${pageId}`;
-    const pageRef = doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pageId);
-
-    onProgress?.({
-      stage: 'upload_page',
-      label: `${progressPrefix}Compressione pagina ${i + 1}/${pages.length} di "${sanitizedMeta.title}"...`
-    });
-
-    const packedRes = await compressPageForCloud(p.strokes || [], p.textBoxes || []);
-    _throwIfAborted(signal);
-    const hash = await sha256Uint8Array(packedRes.compressed);
-    nextPageHashes[pageId] = hash;
-
-    const existingPage = cloudPageById.get(pageId) || null;
-    if (existingPage && !existingPage.deleted && existingPage.hash === hash) {
-      stats.skippedPages += 1;
-      continue;
-    }
-
-    if (packedRes.nearLimit) {
-      stats.nearLimitPages.push({
-        notebookTitle: sanitizedMeta.title,
-        pageNumber: i + 1,
-        byteLength: packedRes.totalBytes,
-        chunked: packedRes.chunked,
-        chunkCount: packedRes.chunkCount
-      });
-    }
-
-    const clientUpdatedAt = sanitizedMeta.clientUpdatedAt;
-    const emptyBytes = Bytes.fromUint8Array(new Uint8Array(0));
-
-    if (packedRes.chunked) {
-      // Prima aggiorniamo/creiamo il documento padre della pagina (richiesto da get() delle regole sui chunk)
-      if (!existingPage) {
-        try {
-          await setDoc(pageRef, {
-            pageId,
-            notebookId,
-            ownerUid: uid,
-            hash,
-            chunked: true,
-            chunkCount: packedRes.chunkCount,
-            totalBytes: packedRes.totalBytes,
-            payload: emptyBytes,
-            deleted: false,
-            clientUpdatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, pagePath);
-        }
-      } else {
-        try {
-          await updateDoc(pageRef, {
-            hash,
-            chunked: true,
-            chunkCount: packedRes.chunkCount,
-            totalBytes: packedRes.totalBytes,
-            payload: emptyBytes,
-            deleted: false,
-            clientUpdatedAt,
-            updatedAt: serverTimestamp()
-          });
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, pagePath);
-        }
-      }
-
-      const prevChunkCount = existingPage?.chunked ? (existingPage.chunkCount || 0) : 0;
-      for (let cIdx = 0; cIdx < packedRes.chunks.length; cIdx++) {
+    await runWithConcurrency(
+      activePages,
+      SYNC_PAGE_CONCURRENCY,
+      async ({ page: p }) => {
         _throwIfAborted(signal);
+        const pageId = p.pageId;
+        const pagePath = `${pagesPathLabel}/${pageId}`;
+        const pageRef = doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pageId);
+
+        const packedRes = await compressPageForCloud(p.strokes || [], p.textBoxes || []);
+        _throwIfAborted(signal);
+        const hash = await sha256Uint8Array(packedRes.compressed);
+        nextPageHashes[pageId] = hash;
+
+        const existingPage = cloudPageById.get(pageId) || null;
+        if (existingPage && !existingPage.deleted && existingPage.hash === hash) {
+          stats.skippedPages += 1;
+          completedPages += 1;
+          return;
+        }
+
         onProgress?.({
-          stage: 'upload_chunk',
-          label: `${progressPrefix}Invio frammento ${cIdx + 1}/${packedRes.chunks.length} (pag. ${i + 1} di "${sanitizedMeta.title}")...`
+          stage: 'upload_page',
+          label: `${progressPrefix}Caricamento pagina ${Math.min(activePages.length, completedPages + 1)}/${activePages.length} di "${sanitizedMeta.title}"...`
         });
-        const chunkRef = doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pageId, 'chunks', String(cIdx));
-        const chunkPath = `${pagePath}/chunks/${cIdx}`;
-        const chunkData = Bytes.fromUint8Array(packedRes.chunks[cIdx]);
-        try {
-          if (cIdx < prevChunkCount) {
-            await updateDoc(chunkRef, {
-              index: cIdx,
-              data: chunkData,
-              updatedAt: serverTimestamp()
-            });
+
+        if (packedRes.nearLimit) {
+          stats.nearLimitPages.push({
+            notebookTitle: sanitizedMeta.title,
+            pageNumber: activePages.findIndex(item => item.page.pageId === pageId) + 1,
+            byteLength: packedRes.totalBytes,
+            chunked: packedRes.chunked,
+            chunkCount: packedRes.chunkCount
+          });
+        }
+
+        const clientUpdatedAt = sanitizedMeta.clientUpdatedAt;
+        const emptyBytes = Bytes.fromUint8Array(new Uint8Array(0));
+
+        if (packedRes.chunked) {
+          // Prima aggiorniamo/creiamo il documento padre della pagina (richiesto da get() delle regole sui chunk)
+          if (!existingPage) {
+            try {
+              await setDoc(pageRef, {
+                pageId,
+                notebookId,
+                ownerUid: uid,
+                hash,
+                chunked: true,
+                chunkCount: packedRes.chunkCount,
+                totalBytes: packedRes.totalBytes,
+                payload: emptyBytes,
+                deleted: false,
+                clientUpdatedAt,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              });
+              stats.writesApprox += 1;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.CREATE, pagePath);
+            }
           } else {
-            await setDoc(chunkRef, {
-              index: cIdx,
-              ownerUid: uid,
-              data: chunkData,
-              updatedAt: serverTimestamp()
-            });
+            try {
+              await updateDoc(pageRef, {
+                hash,
+                chunked: true,
+                chunkCount: packedRes.chunkCount,
+                totalBytes: packedRes.totalBytes,
+                payload: emptyBytes,
+                deleted: false,
+                clientUpdatedAt,
+                updatedAt: serverTimestamp()
+              });
+              stats.writesApprox += 1;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.UPDATE, pagePath);
+            }
           }
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, cIdx < prevChunkCount ? OperationType.UPDATE : OperationType.CREATE, chunkPath);
-        }
-      }
 
-      if (prevChunkCount > packedRes.chunkCount) {
-        await _deleteChunkRange(uid, notebookId, pageId, packedRes.chunkCount, prevChunkCount, stats);
-      }
-    } else {
-      const payloadBytes = Bytes.fromUint8Array(packedRes.compressed);
-      if (!existingPage) {
-        try {
-          await setDoc(pageRef, {
-            pageId,
-            notebookId,
-            ownerUid: uid,
-            hash,
-            chunked: false,
-            chunkCount: 1,
-            totalBytes: packedRes.totalBytes,
-            payload: payloadBytes,
-            deleted: false,
-            clientUpdatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, pagePath);
-        }
-      } else {
-        try {
-          await updateDoc(pageRef, {
-            hash,
-            chunked: false,
-            chunkCount: 1,
-            totalBytes: packedRes.totalBytes,
-            payload: payloadBytes,
-            deleted: false,
-            clientUpdatedAt,
-            updatedAt: serverTimestamp()
-          });
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, pagePath);
-        }
-      }
+          const prevChunkCount = existingPage?.chunked ? (existingPage.chunkCount || 0) : 0;
+          await runWithConcurrency(
+            packedRes.chunks,
+            SYNC_PAGE_CONCURRENCY,
+            async (rawChunk, cIdx) => {
+              _throwIfAborted(signal);
+              const chunkRef = doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pageId, 'chunks', String(cIdx));
+              const chunkPath = `${pagePath}/chunks/${cIdx}`;
+              const chunkData = Bytes.fromUint8Array(rawChunk);
+              try {
+                if (cIdx < prevChunkCount) {
+                  await updateDoc(chunkRef, {
+                    index: cIdx,
+                    data: chunkData,
+                    updatedAt: serverTimestamp()
+                  });
+                } else {
+                  await setDoc(chunkRef, {
+                    index: cIdx,
+                    ownerUid: uid,
+                    data: chunkData,
+                    updatedAt: serverTimestamp()
+                  });
+                }
+                stats.writesApprox += 1;
+              } catch (err) {
+                handleFirestoreError(err, cIdx < prevChunkCount ? OperationType.UPDATE : OperationType.CREATE, chunkPath);
+              }
+            },
+            { signal, onAbort: () => new SyncAbortedError() }
+          );
 
-      if (existingPage?.chunked || (existingPage?.chunkCount || 0) > 1) {
-        await _deleteAllChunksOfPage(uid, notebookId, pageId, stats);
-      }
+          if (prevChunkCount > packedRes.chunkCount) {
+            await _deleteChunkRange(uid, notebookId, pageId, packedRes.chunkCount, prevChunkCount, stats, signal);
+          }
+        } else {
+          const payloadBytes = Bytes.fromUint8Array(packedRes.compressed);
+          if (!existingPage) {
+            try {
+              await setDoc(pageRef, {
+                pageId,
+                notebookId,
+                ownerUid: uid,
+                hash,
+                chunked: false,
+                chunkCount: 1,
+                totalBytes: packedRes.totalBytes,
+                payload: payloadBytes,
+                deleted: false,
+                clientUpdatedAt,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              });
+              stats.writesApprox += 1;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.CREATE, pagePath);
+            }
+          } else {
+            try {
+              await updateDoc(pageRef, {
+                hash,
+                chunked: false,
+                chunkCount: 1,
+                totalBytes: packedRes.totalBytes,
+                payload: payloadBytes,
+                deleted: false,
+                clientUpdatedAt,
+                updatedAt: serverTimestamp()
+              });
+              stats.writesApprox += 1;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.UPDATE, pagePath);
+            }
+          }
+
+          if (existingPage?.chunked || (existingPage?.chunkCount || 0) > 1) {
+            await _deleteAllChunksOfPage(uid, notebookId, pageId, stats, signal);
+          }
+        }
+
+        if (!existingPage) {
+          uploadedNewPageIds.push(pageId);
+        }
+        completedPages += 1;
+        stats.uploadedPages += 1;
+        stats.bytesUploaded += packedRes.totalBytes;
+      },
+      { signal, onAbort: () => new SyncAbortedError() }
+    );
+
+    // Finalizza i metadati del quaderno (pageOrder/pageCount reali) solo dopo che
+    // tutte le pagine attive e relativi chunk sono stati caricati con successo.
+    _throwIfAborted(signal);
+    try {
+      await updateDoc(nbDocRef, {
+        title: sanitizedMeta.title,
+        coverColor: sanitizedMeta.coverColor,
+        pattern: sanitizedMeta.pattern,
+        folderId: sanitizedMeta.folderId,
+        isFavorite: sanitizedMeta.isFavorite,
+        pageOrder: sanitizedMeta.pageOrder,
+        pageCount: sanitizedMeta.pageCount,
+        lastPageIndex: sanitizedMeta.lastPageIndex,
+        toolbarSettings: sanitizedMeta.toolbarSettings,
+        deleted: false,
+        clientCreatedAt: sanitizedMeta.clientCreatedAt,
+        clientUpdatedAt: sanitizedMeta.clientUpdatedAt,
+        lastEditAt: sanitizedMeta.lastEditAt,
+        updatedAt: serverTimestamp()
+      });
+      stats.writesApprox += 1;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, nbDocPath);
     }
-
-    if (!existingPage) {
-      uploadedNewPageIds.push(pageId);
-    }
-    stats.uploadedPages += 1;
-    stats.bytesUploaded += packedRes.totalBytes;
-  }
-
-  // Finalizza i metadati del quaderno (pageOrder/pageCount reali) solo dopo che
-  // tutte le pagine attive e relativi chunk sono stati caricati con successo.
-  try {
-    await updateDoc(nbDocRef, {
-      title: sanitizedMeta.title,
-      coverColor: sanitizedMeta.coverColor,
-      pattern: sanitizedMeta.pattern,
-      folderId: sanitizedMeta.folderId,
-      isFavorite: sanitizedMeta.isFavorite,
-      pageOrder: sanitizedMeta.pageOrder,
-      pageCount: sanitizedMeta.pageCount,
-      lastPageIndex: sanitizedMeta.lastPageIndex,
-      toolbarSettings: sanitizedMeta.toolbarSettings,
-      deleted: false,
-      clientCreatedAt: sanitizedMeta.clientCreatedAt,
-      clientUpdatedAt: sanitizedMeta.clientUpdatedAt,
-      lastEditAt: sanitizedMeta.lastEditAt,
-      updatedAt: serverTimestamp()
-    });
-    stats.writesApprox += 1;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, nbDocPath);
-  }
   } catch (uploadErr) {
     if (createdStagingParent) {
-      for (const pid of uploadedNewPageIds) {
-        try {
-          await _deleteAllChunksOfPage(uid, notebookId, pid, stats);
-        } catch {}
-        try {
-          await deleteDoc(doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pid));
-        } catch {}
-      }
       try {
-        await deleteDoc(nbDocRef);
+        const chunkDeleteArrays = await runWithConcurrency(
+          uploadedNewPageIds,
+          SYNC_LIST_CONCURRENCY,
+          (pid) => _collectPageChunkDeleteItems(uid, notebookId, pid, null).catch(() => []),
+          {}
+        );
+        const rollbackDeletes = chunkDeleteArrays.flat();
+        for (const pid of uploadedNewPageIds) {
+          rollbackDeletes.push({
+            ref: doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pid),
+            path: `${pagesPathLabel}/${pid}`
+          });
+        }
+        rollbackDeletes.push({ ref: nbDocRef, path: nbDocPath });
+        await _commitBatchedDeletes(rollbackDeletes, null).catch(() => {});
       } catch {}
     }
     throw uploadErr;
   }
 
-  // Solo dopo aver aggiornato pageOrder sul documento padre eliminiamo le pagine obsolete (best-effort)
+  // Solo dopo aver aggiornato pageOrder sul documento padre eliminiamo le pagine obsolete in batch (best-effort)
+  const obsoletePages = [];
   for (const [oldPid, oldPage] of cloudPageById.entries()) {
-    if (pageOrderSet.has(oldPid)) continue;
+    if (!pageOrderSet.has(oldPid)) {
+      obsoletePages.push({ oldPid, oldPage });
+    }
+  }
+  if (obsoletePages.length > 0) {
     try {
-      if (oldPage.chunked || (oldPage.chunkCount || 0) > 1) {
-        await _deleteAllChunksOfPage(uid, notebookId, oldPid, stats);
+      const obsoleteChunked = obsoletePages.filter(o => o.oldPage.chunked || (o.oldPage.chunkCount || 0) > 1);
+      const chunkDeleteArrays = await runWithConcurrency(
+        obsoleteChunked,
+        SYNC_LIST_CONCURRENCY,
+        ({ oldPid }) => _collectPageChunkDeleteItems(uid, notebookId, oldPid, stats, signal),
+        { signal, onAbort: () => new SyncAbortedError() }
+      );
+      const allObsoleteDeletes = chunkDeleteArrays.flat();
+      for (const { oldPid } of obsoletePages) {
+        allObsoleteDeletes.push({
+          ref: doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', oldPid),
+          path: `${pagesPathLabel}/${oldPid}`
+        });
       }
-      await deleteDoc(doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', oldPid));
-      stats.writesApprox += 1;
+      await _commitBatchedDeletes(allObsoleteDeletes, stats, signal);
     } catch (cleanupErr) {
-      console.warn('[sync-cloud] cleanup removed page skipped:', oldPid, cleanupErr);
+      if (cleanupErr instanceof SyncAbortedError) throw cleanupErr;
+      console.warn('[sync-cloud] cleanup removed pages skipped:', cleanupErr);
     }
   }
 
@@ -461,6 +527,7 @@ async function _downloadNotebookFromCloud({
   uid,
   cloudNb,
   prevSyncEntry = null,
+  forceDownloadPages = false,
   stats,
   onProgress,
   progressPrefix = '',
@@ -488,64 +555,72 @@ async function _downloadNotebookFromCloud({
 
   const prevHashes = prevSyncEntry?.pageHashes || {};
   const orderedIds = sanitizePageOrder(cloudNb.pageOrder);
-  const downloadedPages = [];
+  const downloadedPages = new Array(orderedIds.length);
   const nextPageHashes = {};
+  let completedPages = 0;
 
-  for (let i = 0; i < orderedIds.length; i++) {
-    _throwIfAborted(signal);
-    const pid = orderedIds[i];
-    const cp = cloudPageMap.get(pid);
-    if (!cp || cp.deleted) {
-      throw new Error(
-        `Sincronizzazione cloud incompleta per "${cloudNb.title || nbId}": pagina ${i + 1} (${pid}) mancante nel cloud. Riprova a sincronizzare dal dispositivo di origine.`
-      );
-    }
+  await runWithConcurrency(
+    orderedIds,
+    SYNC_PAGE_CONCURRENCY,
+    async (pid, idx) => {
+      _throwIfAborted(signal);
+      const cp = cloudPageMap.get(pid);
+      if (!cp || cp.deleted) {
+        throw new Error(
+          `Sincronizzazione cloud incompleta per "${cloudNb.title || nbId}": pagina ${idx + 1} (${pid}) mancante nel cloud. Riprova a sincronizzare dal dispositivo di origine.`
+        );
+      }
 
-    if (cp.hash && prevHashes[pid] === cp.hash && localPageMap.has(pid)) {
-      const reused = localPageMap.get(pid);
-      downloadedPages.push({
-        pageId: pid,
-        strokes: reused.strokes || [],
-        textBoxes: Array.isArray(reused.textBoxes) ? reused.textBoxes : []
+      if (!forceDownloadPages && cp.hash && prevHashes[pid] === cp.hash && localPageMap.has(pid)) {
+        const reused = localPageMap.get(pid);
+        downloadedPages[idx] = {
+          pageId: pid,
+          strokes: reused.strokes || [],
+          textBoxes: Array.isArray(reused.textBoxes) ? reused.textBoxes : []
+        };
+        nextPageHashes[pid] = cp.hash;
+        stats.skippedPages += 1;
+        completedPages += 1;
+        return;
+      }
+
+      onProgress?.({
+        stage: 'download_page',
+        label: `${progressPrefix}Scaricamento pagina ${Math.min(orderedIds.length, completedPages + 1)}/${orderedIds.length} di "${cloudNb.title}"...`
       });
-      nextPageHashes[pid] = cp.hash;
-      stats.skippedPages += 1;
-      continue;
-    }
 
-    onProgress?.({
-      stage: 'download_page',
-      label: `${progressPrefix}Scaricamento pagina ${i + 1}/${orderedIds.length} di "${cloudNb.title}"...`
-    });
+      let compressedBytes;
+      if (cp.chunked) {
+        const chunksPathLabel = `${pagesPathLabel}/${pid}/chunks`;
+        const rawChunks = await _listOwnerCollectionDocs(
+          ['users', uid, 'sync_notebooks', nbId, 'pages', pid, 'chunks'],
+          uid,
+          chunksPathLabel,
+          stats
+        );
+        _throwIfAborted(signal);
+        compressedBytes = reassembleCompressedPageFromChunks(rawChunks);
+      } else {
+        compressedBytes = _bytesFieldToUint8Array(cp.payload);
+      }
 
-    let compressedBytes;
-    if (cp.chunked) {
-      const chunksPathLabel = `${pagesPathLabel}/${pid}/chunks`;
-      const rawChunks = await _listOwnerCollectionDocs(
-        ['users', uid, 'sync_notebooks', nbId, 'pages', pid, 'chunks'],
-        uid,
-        chunksPathLabel,
-        stats
-      );
-      compressedBytes = reassembleCompressedPageFromChunks(rawChunks);
-    } else {
-      compressedBytes = _bytesFieldToUint8Array(cp.payload);
-    }
+      stats.bytesDownloaded += compressedBytes.byteLength;
+      stats.downloadedPages += 1;
 
-    stats.bytesDownloaded += compressedBytes.byteLength;
-    stats.downloadedPages += 1;
+      const bundle = compressedBytes.byteLength > 0
+        ? await decompressPageBundle(compressedBytes)
+        : { strokes: [], textBoxes: [] };
 
-    const bundle = compressedBytes.byteLength > 0
-      ? await decompressPageBundle(compressedBytes)
-      : { strokes: [], textBoxes: [] };
-
-    downloadedPages.push({
-      pageId: pid,
-      strokes: Array.isArray(bundle.strokes) ? bundle.strokes : [],
-      textBoxes: Array.isArray(bundle.textBoxes) ? bundle.textBoxes : []
-    });
-    if (cp.hash) nextPageHashes[pid] = cp.hash;
-  }
+      downloadedPages[idx] = {
+        pageId: pid,
+        strokes: Array.isArray(bundle.strokes) ? bundle.strokes : [],
+        textBoxes: Array.isArray(bundle.textBoxes) ? bundle.textBoxes : []
+      };
+      if (cp.hash) nextPageHashes[pid] = cp.hash;
+      completedPages += 1;
+    },
+    { signal, onAbort: () => new SyncAbortedError() }
+  );
 
   if (downloadedPages.length === 0) {
     const fallbackPid = generatePageId();
@@ -646,8 +721,10 @@ async function _markNotebookDeletedInCloud({
   notebookId,
   existingCloudNb,
   tombstoneMs,
-  stats
+  stats,
+  signal = null
 }) {
+  _throwIfAborted(signal);
   const pagesPathLabel = `users/${uid}/sync_notebooks/${notebookId}/pages`;
   const cloudPages = await _listOwnerCollectionDocs(
     ['users', uid, 'sync_notebooks', notebookId, 'pages'],
@@ -655,19 +732,27 @@ async function _markNotebookDeletedInCloud({
     pagesPathLabel,
     stats
   );
+  _throwIfAborted(signal);
+
+  const chunkedPages = cloudPages.filter(cp => cp.chunked || (cp.chunkCount || 0) > 1);
+  const chunkDeleteArrays = await runWithConcurrency(
+    chunkedPages,
+    SYNC_LIST_CONCURRENCY,
+    (cp) => _collectPageChunkDeleteItems(uid, notebookId, cp.pageId || cp.id, stats, signal),
+    { signal, onAbort: () => new SyncAbortedError() }
+  );
+
+  const allDeleteItems = chunkDeleteArrays.flat();
   for (const cp of cloudPages) {
     const pid = cp.pageId || cp.id;
-    if (cp.chunked || (cp.chunkCount || 0) > 1) {
-      await _deleteAllChunksOfPage(uid, notebookId, pid, stats);
-    }
-    const pagePath = `${pagesPathLabel}/${pid}`;
-    try {
-      await deleteDoc(doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pid));
-      stats.writesApprox += 1;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, pagePath);
-    }
+    allDeleteItems.push({
+      ref: doc(db, 'users', uid, 'sync_notebooks', notebookId, 'pages', pid),
+      path: `${pagesPathLabel}/${pid}`
+    });
   }
+
+  await _commitBatchedDeletes(allDeleteItems, stats, signal);
+  _throwIfAborted(signal);
 
   const tombstonePayload = sanitizeCloudNotebookPayload({
     notebookId,
@@ -761,19 +846,28 @@ export async function peekCloudSyncInventory() {
  * Non avvia alcun listener né sincronizzazione automatica.
  *
  * @param {object} [opts]
+ * @param {'bidirectional'|'pull_cloud'} [opts.mode]
  * @param {(progress: {stage: string, label: string, done?: number, total?: number}) => void} [opts.onProgress]
  * @param {(conflicts: Array<object>) => Promise<Record<string, 'keep_local'|'use_cloud'|'keep_both'|'skip'>>} [opts.onConflicts]
  */
-export async function runManualCloudSync({ onProgress, onConflicts, signal = null } = {}) {
+export async function runManualCloudSync({
+  mode = SYNC_MODE_BIDIRECTIONAL,
+  onProgress,
+  onConflicts,
+  signal = null
+} = {}) {
   if (_syncInFlight) {
     throw new Error('Sincronizzazione già in corso');
   }
+
+  const syncMode = mode === SYNC_MODE_PULL_CLOUD ? SYNC_MODE_PULL_CLOUD : SYNC_MODE_BIDIRECTIONAL;
 
   const run = withCrossTabSyncLock(async () => {
     const user = _requireVerifiedCloudUser();
     const uid = user.uid;
 
     const stats = {
+      mode: syncMode,
       uploadedFolders: 0,
       downloadedFolders: 0,
       uploadedNotebooks: 0,
@@ -830,6 +924,7 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
         cloudItems: cloudFolders,
         localTombstones: tombstones.folders,
         lastSyncMap: prevSyncState.folders || {},
+        mode: syncMode,
         getLocalSignature: computeFolderMetaSignature,
         getCloudSignature: computeFolderMetaSignature
       });
@@ -839,6 +934,7 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
         cloudItems: cloudNotebooks,
         localTombstones: tombstones.notebooks,
         lastSyncMap: prevSyncState.notebooks || {},
+        mode: syncMode,
         getLocalSignature: computeNotebookMetaSignature,
         getCloudSignature: computeNotebookMetaSignature
       });
@@ -914,6 +1010,7 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
         _throwIfAborted(signal);
         const localRec = { ...cloudFolderToLocalRecord(cf), ownerUid: uid };
         await saveFolderToDB(localRec, { preserveUpdatedAt: true, ownerUid: uid });
+        clearLocalDeletion('folders', cf.id, uid);
         nextSyncState.folders[cf.id] = {
           localUpdatedMs: parseSyncTimestampMs(localRec.updatedAt),
           cloudServerUpdatedMs: parseSyncTimestampMs(cf.updatedAt || cf.clientUpdatedAt),
@@ -923,76 +1020,61 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
         stats.downloadedFolders += 1;
       }
 
-      for (const lf of folderUploads) {
-        _throwIfAborted(signal);
-        const existingCloud = cloudFolderById.get(lf.id) || null;
-        const payload = sanitizeCloudFolderPayload({
-          folder: lf,
-          ownerUid: uid,
-          deleted: false,
-          existingCloud
-        });
-        const fRef = doc(db, 'users', uid, 'sync_folders', lf.id);
-        const fPath = `users/${uid}/sync_folders/${lf.id}`;
-        try {
-          if (!existingCloud) {
-            await setDoc(fRef, {
-              ...payload,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp()
-            });
-          } else {
-            await updateDoc(fRef, {
-              name: payload.name,
-              parentId: payload.parentId,
-              color: payload.color,
-              deleted: false,
-              clientCreatedAt: payload.clientCreatedAt,
-              clientUpdatedAt: payload.clientUpdatedAt,
-              updatedAt: serverTimestamp()
-            });
+      await runWithConcurrency(
+        folderUploads,
+        SYNC_PAGE_CONCURRENCY,
+        async (lf) => {
+          _throwIfAborted(signal);
+          const existingCloud = cloudFolderById.get(lf.id) || null;
+          const payload = sanitizeCloudFolderPayload({
+            folder: lf,
+            ownerUid: uid,
+            deleted: false,
+            existingCloud
+          });
+          const fRef = doc(db, 'users', uid, 'sync_folders', lf.id);
+          const fPath = `users/${uid}/sync_folders/${lf.id}`;
+          try {
+            if (!existingCloud) {
+              await setDoc(fRef, {
+                ...payload,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              });
+            } else {
+              await updateDoc(fRef, {
+                name: payload.name,
+                parentId: payload.parentId,
+                color: payload.color,
+                deleted: false,
+                clientCreatedAt: payload.clientCreatedAt,
+                clientUpdatedAt: payload.clientUpdatedAt,
+                updatedAt: serverTimestamp()
+              });
+            }
+            stats.writesApprox += 1;
+          } catch (err) {
+            handleFirestoreError(err, existingCloud ? OperationType.UPDATE : OperationType.CREATE, fPath);
           }
-          stats.writesApprox += 1;
-        } catch (err) {
-          handleFirestoreError(err, existingCloud ? OperationType.UPDATE : OperationType.CREATE, fPath);
-        }
-        clearLocalDeletion('folders', lf.id, uid);
-        nextSyncState.folders[lf.id] = {
-          localUpdatedMs: parseSyncTimestampMs(lf.updatedAt || lf.createdAt),
-          cloudServerUpdatedMs: 0,
-          uploadedClientUpdatedAt: payload.clientUpdatedAt,
-          localMetaSignature: computeFolderMetaSignature(lf),
-          cloudMetaSignature: computeFolderMetaSignature(payload)
-        };
-        stats.uploadedFolders += 1;
-      }
+          clearLocalDeletion('folders', lf.id, uid);
+          nextSyncState.folders[lf.id] = {
+            localUpdatedMs: parseSyncTimestampMs(lf.updatedAt || lf.createdAt),
+            cloudServerUpdatedMs: 0,
+            uploadedClientUpdatedAt: payload.clientUpdatedAt,
+            localMetaSignature: computeFolderMetaSignature(lf),
+            cloudMetaSignature: computeFolderMetaSignature(payload)
+          };
+          stats.uploadedFolders += 1;
+        },
+        { signal, onAbort: () => new SyncAbortedError() }
+      );
 
       const folderIdsToDeleteLocal = [];
+      const folderCloudDeletes = [];
       for (const act of resolvedFolderActions) {
         _throwIfAborted(signal);
         if (act.action === 'delete_cloud' && act.cloud) {
-          const payload = sanitizeCloudFolderPayload({
-            folderId: act.id,
-            ownerUid: uid,
-            deleted: true,
-            existingCloud: act.cloud,
-            deletedAtMs: act.tombstoneMs
-          });
-          const fRef = doc(db, 'users', uid, 'sync_folders', act.id);
-          const fPath = `users/${uid}/sync_folders/${act.id}`;
-          try {
-            await updateDoc(fRef, {
-              deleted: true,
-              clientUpdatedAt: payload.clientUpdatedAt,
-              updatedAt: serverTimestamp()
-            });
-            stats.writesApprox += 1;
-          } catch (err) {
-            handleFirestoreError(err, OperationType.UPDATE, fPath);
-          }
-          clearLocalDeletion('folders', act.id, uid);
-          delete nextSyncState.folders[act.id];
-          stats.deletedCloud += 1;
+          folderCloudDeletes.push(act);
         } else if (act.action === 'delete_local') {
           folderIdsToDeleteLocal.push(act.id);
           delete nextSyncState.folders[act.id];
@@ -1011,6 +1093,39 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
         }
       }
 
+      if (folderCloudDeletes.length > 0) {
+        await runWithConcurrency(
+          folderCloudDeletes,
+          SYNC_PAGE_CONCURRENCY,
+          async (act) => {
+            _throwIfAborted(signal);
+            const payload = sanitizeCloudFolderPayload({
+              folderId: act.id,
+              ownerUid: uid,
+              deleted: true,
+              existingCloud: act.cloud,
+              deletedAtMs: act.tombstoneMs
+            });
+            const fRef = doc(db, 'users', uid, 'sync_folders', act.id);
+            const fPath = `users/${uid}/sync_folders/${act.id}`;
+            try {
+              await updateDoc(fRef, {
+                deleted: true,
+                clientUpdatedAt: payload.clientUpdatedAt,
+                updatedAt: serverTimestamp()
+              });
+              stats.writesApprox += 1;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.UPDATE, fPath);
+            }
+            clearLocalDeletion('folders', act.id, uid);
+            delete nextSyncState.folders[act.id];
+            stats.deletedCloud += 1;
+          },
+          { signal, onAbort: () => new SyncAbortedError() }
+        );
+      }
+
       if (folderIdsToDeleteLocal.length > 0) {
         _throwIfAborted(signal);
         await deleteLibraryItemsFromDB({
@@ -1026,13 +1141,8 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
       const existingTitlesSet = new Set(
         localNotebooks.map(n => String(n?.title || '').trim().toLowerCase()).filter(Boolean)
       );
-      const nbWorkQueue = resolvedNotebookActions.filter(
-        a => a.action !== 'noop' && a.action !== 'skip'
-      );
-      let completedNbSteps = 0;
-
+      const nbWorkQueue = [];
       for (const act of resolvedNotebookActions) {
-        _throwIfAborted(signal);
         if (act.action === 'noop') {
           if (act.clearTombstone) clearLocalDeletion('notebooks', act.id, uid);
           if (act.local && act.cloud && !act.cloud.deleted) {
@@ -1048,98 +1158,117 @@ export async function runManualCloudSync({ onProgress, onConflicts, signal = nul
           }
           continue;
         }
-
         if (act.action === 'skip') continue;
+        nbWorkQueue.push(act);
+      }
 
-        completedNbSteps++;
-        const prefix = nbWorkQueue.length > 1 ? `[${completedNbSteps}/${nbWorkQueue.length}] ` : '';
+      let startedNbSteps = 0;
 
-        if (act.action === 'upload') {
-          onProgress?.({
-            stage: 'upload_nb',
-            done: completedNbSteps - 1,
-            total: nbWorkQueue.length,
-            label: `${prefix}Caricamento "${act.local?.title || 'Quaderno'}"...`
-          });
-          const entry = await _uploadNotebookToCloud({
-            uid,
-            notebookId: act.id,
-            existingCloudNb: act.cloud || null,
-            stats,
-            onProgress,
-            progressPrefix: prefix,
-            signal
-          });
-          if (entry) nextSyncState.notebooks[act.id] = entry;
-        } else if (act.action === 'download' || act.action === 'keep_both_download') {
-          if (act.action === 'keep_both_download') {
+      await runWithConcurrency(
+        nbWorkQueue,
+        SYNC_NOTEBOOK_CONCURRENCY,
+        async (act) => {
+          _throwIfAborted(signal);
+          const stepNum = ++startedNbSteps;
+          const prefix = nbWorkQueue.length > 1 ? `[${stepNum}/${nbWorkQueue.length}] ` : '';
+
+          if (act.action === 'upload') {
             onProgress?.({
-              stage: 'duplicate',
-              label: `${prefix}Salvataggio copia locale di "${act.local?.title || 'Quaderno'}"...`
+              stage: 'upload_nb',
+              done: stepNum - 1,
+              total: nbWorkQueue.length,
+              label: `${prefix}Caricamento "${act.local?.title || 'Quaderno'}"...`
             });
-            const duplicated = await _duplicateLocalNotebookForConflict(uid, act.id, existingTitlesSet);
-            if (duplicated) {
-              const dupEntry = await _uploadNotebookToCloud({
-                uid,
-                notebookId: duplicated.id,
-                existingCloudNb: null,
-                stats,
-                onProgress,
-                progressPrefix: prefix,
-                signal
+            const entry = await _uploadNotebookToCloud({
+              uid,
+              notebookId: act.id,
+              existingCloudNb: act.cloud || null,
+              stats,
+              onProgress,
+              progressPrefix: prefix,
+              signal
+            });
+            if (entry) nextSyncState.notebooks[act.id] = entry;
+          } else if (act.action === 'download' || act.action === 'keep_both_download') {
+            if (act.action === 'keep_both_download') {
+              onProgress?.({
+                stage: 'duplicate',
+                label: `${prefix}Salvataggio copia locale di "${act.local?.title || 'Quaderno'}"...`
               });
-              if (dupEntry) nextSyncState.notebooks[duplicated.id] = dupEntry;
+              const duplicated = await _duplicateLocalNotebookForConflict(uid, act.id, existingTitlesSet);
+              if (duplicated) {
+                const dupEntry = await _uploadNotebookToCloud({
+                  uid,
+                  notebookId: duplicated.id,
+                  existingCloudNb: null,
+                  stats,
+                  onProgress,
+                  progressPrefix: prefix,
+                  signal
+                });
+                if (dupEntry) nextSyncState.notebooks[duplicated.id] = dupEntry;
+              }
+            }
+
+            onProgress?.({
+              stage: 'download_nb',
+              done: stepNum - 1,
+              total: nbWorkQueue.length,
+              label: `${prefix}Scaricamento "${act.cloud?.title || 'Quaderno'}"...`
+            });
+            const entry = await _downloadNotebookFromCloud({
+              uid,
+              cloudNb: act.cloud,
+              prevSyncEntry: prevSyncState.notebooks?.[act.id] || null,
+              forceDownloadPages: syncMode === SYNC_MODE_PULL_CLOUD || act.reason === 'pull_cloud_overwrite',
+              stats,
+              onProgress,
+              progressPrefix: prefix,
+              signal
+            });
+            if (act.clearTombstone) {
+              clearLocalDeletion('notebooks', act.id, uid);
+            }
+            nextSyncState.notebooks[act.id] = entry;
+            if (stats.openNotebookId && stats.openNotebookId === act.id) {
+              stats.updatedOpenNotebook = true;
+            }
+          } else if (act.action === 'delete_cloud' && act.cloud) {
+            onProgress?.({
+              stage: 'delete_cloud',
+              done: stepNum - 1,
+              total: nbWorkQueue.length,
+              label: `${prefix}Rimozione dal cloud "${act.cloud?.title || 'Quaderno'}"...`
+            });
+            await _markNotebookDeletedInCloud({
+              uid,
+              notebookId: act.id,
+              existingCloudNb: act.cloud,
+              tombstoneMs: act.tombstoneMs,
+              stats,
+              signal
+            });
+            delete nextSyncState.notebooks[act.id];
+          } else if (act.action === 'delete_local') {
+            onProgress?.({
+              stage: 'delete_local',
+              done: stepNum - 1,
+              total: nbWorkQueue.length,
+              label: `${prefix}Rimozione locale "${act.local?.title || 'Quaderno'}"...`
+            });
+            await deleteNotebookFromDB(act.id, { fromCloudSync: true, ownerUid: uid });
+            delete nextSyncState.notebooks[act.id];
+            stats.deletedLocal += 1;
+            if (stats.openNotebookId && stats.openNotebookId === act.id) {
+              stats.deletedOpenNotebook = true;
             }
           }
+        },
+        { signal, onAbort: () => new SyncAbortedError() }
+      );
 
-          onProgress?.({
-            stage: 'download_nb',
-            done: completedNbSteps - 1,
-            total: nbWorkQueue.length,
-            label: `${prefix}Scaricamento "${act.cloud?.title || 'Quaderno'}"...`
-          });
-          const entry = await _downloadNotebookFromCloud({
-            uid,
-            cloudNb: act.cloud,
-            prevSyncEntry: prevSyncState.notebooks?.[act.id] || null,
-            stats,
-            onProgress,
-            progressPrefix: prefix,
-            signal
-          });
-          nextSyncState.notebooks[act.id] = entry;
-          if (stats.openNotebookId && stats.openNotebookId === act.id) {
-            stats.updatedOpenNotebook = true;
-          }
-        } else if (act.action === 'delete_cloud' && act.cloud) {
-          onProgress?.({
-            stage: 'delete_cloud',
-            done: completedNbSteps - 1,
-            total: nbWorkQueue.length,
-            label: `${prefix}Rimozione dal cloud "${act.cloud?.title || 'Quaderno'}"...`
-          });
-          await _markNotebookDeletedInCloud({
-            uid,
-            notebookId: act.id,
-            existingCloudNb: act.cloud,
-            tombstoneMs: act.tombstoneMs,
-            stats
-          });
-          delete nextSyncState.notebooks[act.id];
-        } else if (act.action === 'delete_local') {
-          onProgress?.({
-            stage: 'delete_local',
-            done: completedNbSteps - 1,
-            total: nbWorkQueue.length,
-            label: `${prefix}Rimozione locale "${act.local?.title || 'Quaderno'}"...`
-          });
-          await deleteNotebookFromDB(act.id, { fromCloudSync: true, ownerUid: uid });
-          delete nextSyncState.notebooks[act.id];
-          stats.deletedLocal += 1;
-          if (stats.openNotebookId && stats.openNotebookId === act.id) {
-            stats.deletedOpenNotebook = true;
-          }
-        }
+      if (syncMode === SYNC_MODE_PULL_CLOUD) {
+        clearAllLocalTombstones(uid);
       }
 
       syncSucceeded = true;
