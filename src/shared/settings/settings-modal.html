@@ -282,7 +282,7 @@
             <span>
               <span class="block font-semibold text-slate-800 dark:text-slate-200">Inchiostro delegato di sistema (bassa latenza)</span>
               <span class="block text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                Usa la predizione hardware diretta del browser/OS per penna e stilografica anche con filtri attivi. Può mostrare un lieve scarto visivo rispetto ai filtri di stabilizzazione.
+                Usa la predizione hardware diretta del browser/OS per penna e stilografica insieme alla nostra anteprima per confronto diretto. Può mostrare un lieve scarto visivo rispetto ai filtri di stabilizzazione.
               </span>
               <span id="delegatedInkSupportHint" class="block text-[10px] text-slate-400 dark:text-slate-500 mt-0.5"></span>
             </span>
@@ -427,11 +427,11 @@
                 </span>
               </label>
 
-              <label class="flex items-start gap-2.5 cursor-pointer">
+              <label id="settingPipeHoverPredictionRow" class="flex items-start gap-2.5 cursor-pointer">
                 <input type="checkbox" id="settingPipeHoverPrediction" checked class="mt-0.5 shrink-0">
                 <span>
                   <span class="block font-medium text-slate-800 dark:text-slate-200">Predizione pre-contatto da hover</span>
-                  <span class="block text-[10px] text-slate-500 dark:text-slate-400">Usa la traiettoria in avvicinamento prima del tocco per anticipare l'attacco (solo anteprima, mai salvata).</span>
+                  <span id="settingPipeHoverPredictionDesc" class="block text-[10px] text-slate-500 dark:text-slate-400">Usa la traiettoria in avvicinamento prima del tocco per anticipare l'attacco (solo anteprima, mai salvata).</span>
                 </span>
               </label>
             </div>

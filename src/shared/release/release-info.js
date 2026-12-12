@@ -2,16 +2,26 @@
 // NON modificare manualmente: viene rigenerato ad ogni `npm run build`.
 
 export const RELEASE_INFO = Object.freeze({
-  "version": "0.6.20",
-  "builtAt": "2026-12-12T11:22:19.116Z",
+  "version": "0.6.21",
+  "builtAt": "2026-12-12T13:59:08.671Z",
   "date": "2026-12-12",
   "currentNotes": [
-    "**Scrittura con matita e penna subito reattiva anche su pagine ricche di tratti**: migliorato il disegno delle pagine con tratti a matita e aggiornata l'anteprima in memoria in modo mirato ad ogni nuovo tratto, eliminando i ritardi all'avvio della parola successiva e gli scatti tra un tratto e l'altro su tablet e portatili compatti come Surface Go.",
-    "**Ingrandimento immediato e più leggero per la memoria**: avvicinando o spostando il foglio, l'area visibile appare subito sfruttando le immagini già pronte e si rifinisce ad alta definizione in secondo piano senza rallentare la scrittura né appesantire la memoria grafica."
+    "**Anteprima della punta più vicina allo stilo e senza vuoti tra un fotogramma e l'altro**: l'anteprima in tempo reale ora colma subito la distanza fino alla posizione reale della penna, resta attiva anche con stabilizzazione allo 0%, estende le previsioni di sistema troppo corte e frena automaticamente nelle curve strette e nei cambi di direzione delle lettere piccole.",
+    "**Confronto diretto con l'inchiostro delegato di sistema**: attivando l'inchiostro delegato dalle impostazioni, l'anteprima dell'app rimane attiva in parallelo anziché spegnersi, permettendo di confrontare direttamente sotto la punta la risposta dei due sistemi.",
+    "**Chiarezza nelle impostazioni di predizione**: disattivando *Predizione punta a schermo*, l'opzione *Predizione pre-contatto da hover* viene attenuata, bloccata e spiegata come dipendente, mantenendo memorizzata la preferenza per quando viene riattivata."
   ],
-  "notesSourceVersion": "0.6.20",
+  "notesSourceVersion": "0.6.21",
   "hasExactChangelog": true,
   "releases": [
+    {
+      "version": "0.6.21",
+      "date": "2026-12-12",
+      "items": [
+        "**Anteprima della punta più vicina allo stilo e senza vuoti tra un fotogramma e l'altro**: l'anteprima in tempo reale ora colma subito la distanza fino alla posizione reale della penna, resta attiva anche con stabilizzazione allo 0%, estende le previsioni di sistema troppo corte e frena automaticamente nelle curve strette e nei cambi di direzione delle lettere piccole.",
+        "**Confronto diretto con l'inchiostro delegato di sistema**: attivando l'inchiostro delegato dalle impostazioni, l'anteprima dell'app rimane attiva in parallelo anziché spegnersi, permettendo di confrontare direttamente sotto la punta la risposta dei due sistemi.",
+        "**Chiarezza nelle impostazioni di predizione**: disattivando *Predizione punta a schermo*, l'opzione *Predizione pre-contatto da hover* viene attenuata, bloccata e spiegata come dipendente, mantenendo memorizzata la preferenza per quando viene riattivata."
+      ]
+    },
     {
       "version": "0.6.20",
       "date": "2026-12-12",

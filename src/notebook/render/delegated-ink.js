@@ -4,7 +4,7 @@
  * Integrazione opzionale con Web Delegated Ink Trails (`navigator.ink.requestPresenter`).
  * Disattivata di default; quando l'utente la attiva dalle Impostazioni viene
  * forzata su `'pen'` e `'marker'` (anche con filtri/stabilizzatori attivi),
- * sospendendo `.prediction-canvas` finché il presenter di sistema è pronto.
+ * eseguendosi insieme alla nostra `.prediction-canvas` per confronto diretto.
  */
 
 import { getEffectiveColor, isPaperDark, getStrokeBaseSize } from './canvas-helpers.js';

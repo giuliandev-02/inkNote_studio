@@ -57,6 +57,7 @@ import {
 } from '../ink-engine/preprocess.js';
 import { createLiveFilter } from '../ink-engine/live-filter.js';
 import { getHoldMoveTolerancePx } from './shapes/line-snap.js';
+import { shouldSuspendPredictionForLazyString } from './filters/live-stabilizer.js';
 import {
   getCanvasRect,
   screenPointToPage,
@@ -69,6 +70,29 @@ const HOLD_SNAP_DELAY_MS = 320;
 
 let _holdSnapTimer = null;
 let _holdPageData = null;
+let _predIdleClearTimer = null;
+let _predIdlePageData = null;
+
+export function cancelPredictionIdleClear() {
+  if (_predIdleClearTimer !== null) {
+    clearTimeout(_predIdleClearTimer);
+    _predIdleClearTimer = null;
+  }
+  _predIdlePageData = null;
+}
+
+function _armPredictionIdleClear(pageData, delayMs = 48) {
+  cancelPredictionIdleClear();
+  _predIdlePageData = pageData;
+  _predIdleClearTimer = setTimeout(() => {
+    _predIdleClearTimer = null;
+    const targetPage = _predIdlePageData;
+    _predIdlePageData = null;
+    if (targetPage && targetPage._lastPredBBox) {
+      clearPredictions(targetPage);
+    }
+  }, delayMs);
+}
 
 export function clearLineHoldTimer() {
   if (_holdSnapTimer !== null) {
@@ -499,6 +523,7 @@ function _onRafFlushBatch(pageData, batch) {
   if (!pageData || batch.length === 0) return;
   if (!state.currentStroke || !state.isDrawing) return;
   if (state.pendingShape) return;
+  cancelPredictionIdleClear();
   clearPredictions(pageData);
   _processFlushedBatch(pageData, batch);
 
@@ -529,6 +554,47 @@ function _onRafFlushBatch(pageData, batch) {
     });
   }
 
+  // Elimina il vuoto di frame sul rAF: rigenera subito l'anteprima dal punto filtrato
+  // verso l'ultima posizione grezza reale + proiezione cinematica (sospesa solo da Cordino).
+  if (stroke &&
+      state.isDrawing &&
+      !state.pendingShape &&
+      !state.scribbleMode &&
+      stroke.points?.length >= 1) {
+    const isPenStroke = stroke._lastRawPointerEvent?.pointerType === 'pen' ||
+      stroke.points[0]?.pointerType === 'pen';
+    const pipelineCfg = getInkPipelineConfig();
+    const lazySuspended = Boolean(
+      stroke.lazyString &&
+      shouldSuspendPredictionForLazyString(
+        stroke.stabilization != null ? stroke.stabilization : state.stabilization,
+        viewport.scale,
+        state.platform?.family
+      )
+    );
+    if (isPenStroke && pipelineCfg.enablePrediction && !lazySuspended) {
+      const rect = pageData.canvas ? getCanvasRect(pageData.canvas) : (stroke._coordRect || null);
+      const profile = stroke._deviceProfile || getDeviceProfile(state.platform?.family);
+      const caps = getPenCapabilities();
+      const hoverTrail = (stroke.points.length < 3 && pipelineCfg.enableHoverPrediction && stroke._hoverPredSeed)
+        ? stroke._hoverPredSeed
+        : null;
+      drawPredictions(pageData, [], rect, [], {
+        profile,
+        caps,
+        pressureCtx: stroke._pressureNormCtx || null,
+        scale: viewport.scale,
+        hoverTrail,
+        bridgeCoordSpace: stroke._coordSpace === 'screen' ? 'screen' : 'page',
+        rawRing: stroke._rawPredRing || null
+      });
+      if (pageData._lastPredBBox) {
+        const frameDt = Number.isFinite(caps.frameMedianDtMs) ? caps.frameMedianDtMs : 16.67;
+        _armPredictionIdleClear(pageData, Math.max(36, Math.min(64, Math.round(frameDt * 2.8))));
+      }
+    }
+  }
+
   _runPostBatchChecks(pageData);
 }
 
@@ -546,11 +612,13 @@ export function scheduleFlush(pageData) {
 }
 
 export function cancelFlush() {
+  cancelPredictionIdleClear();
   clearLineHoldTimer();
   cancelInputFlush();
 }
 
 export function forceFlushNow(pageData) {
+  cancelPredictionIdleClear();
   forceInputFlushNow(pageData, _onForceFlushBatch);
 }
 

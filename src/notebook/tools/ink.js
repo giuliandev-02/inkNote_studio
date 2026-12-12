@@ -58,7 +58,13 @@ import {
 import { acquireHdLiveSurface } from '../render/hd-zoom.js';
 import { isPointInsideHdRegion } from '../render/hd-zoom-helpers.js';
 import { renderPendingShapeOnOverlay } from './shapes/shape-preview.js';
-import { clearPredictions, ensurePredictionCanvas } from '../render/prediction.js';
+import {
+  clearPredictions,
+  ensurePredictionCanvas,
+  createPredictionRawRing,
+  recordPredictionRawPoint,
+  PREDICTION_SUBPIXEL_SKIP_PX
+} from '../render/prediction.js';
 import {
   shouldUseDelegatedInk,
   syncDelegatedInkPresenter,
@@ -103,7 +109,8 @@ import {
 import { fastHypot } from '../../shared/core/helpers.js';
 import {
   getPendingBatchPoints, scheduleFlush,
-  isPredictionSupported, drawPredictions, clearLineHoldTimer
+  isPredictionSupported, drawPredictions, clearLineHoldTimer,
+  cancelPredictionIdleClear
 } from './tool-shared.js';
 
 function _ensureStrokePressureContext(stroke, preloadedParams = null, preloadedCaps = null) {
@@ -322,6 +329,9 @@ export function beginInkStroke(point, pageData = null, rawEvent = null) {
     '_hoverPredSeed',
     Array.isArray(hoverTrail) && hoverTrail.length >= 2 ? hoverTrail : null
   );
+  const rawPredRing = createPredictionRawRing(4);
+  recordPredictionRawPoint(rawPredRing, initialPt, false, 1.0, 1.0);
+  setNonEnumerable(state.currentStroke, '_rawPredRing', rawPredRing);
   const startPressureCtx = _ensureStrokePressureContext(state.currentStroke, startInkParams, startCaps);
 
   const presentationArea = pageData ? (pageData.canvas || pageData.wrapper) : null;
@@ -354,20 +364,22 @@ export function beginInkStroke(point, pageData = null, rawEvent = null) {
       });
     }
   }
-  const delegatedReady = delegatedWanted && isDelegatedInkReady(presentationArea);
 
-  if (!delegatedReady && pageData && point.pointerType === 'pen' && !state.scribbleMode && startPipelineCfg.enablePrediction) {
+  // Anche con Inchiostro Delegato attivo manteniamo attiva la nostra anteprima
+  // per consentire il confronto diretto con il compositore hardware di sistema.
+  if (pageData && point.pointerType === 'pen' && !state.scribbleMode && startPipelineCfg.enablePrediction) {
     ensurePredictionCanvas(pageData, { profile: startProfile, caps: startCaps });
     const seed = state.currentStroke._hoverPredSeed;
     if (seed && seed.length >= 2 &&
         !(state.lazyString && shouldSuspendPredictionForLazyString(state.stabilization, viewport.scale, state.platform?.family))) {
-      const rect = getCanvasRect(pageData.canvas);
-      drawPredictions(pageData, [], rect, [], {
+      const predRect = rect || getCanvasRect(pageData.canvas);
+      drawPredictions(pageData, [], predRect, [], {
         profile: startProfile,
         caps: startCaps,
         pressureCtx: startPressureCtx,
         scale: viewport.scale,
-        hoverTrail: seed
+        hoverTrail: seed,
+        rawRing: rawPredRing
       });
     }
   }
@@ -463,6 +475,9 @@ export function moveInkStroke(pageData, e) {
   const cachedPressureCtx = _ensureStrokePressureContext(stroke, null, cachedCaps);
 
   const coordSpace = stroke._coordSpace === 'screen' ? 'screen' : 'page';
+  const rect = getCanvasRect(pageData.canvas);
+  const rawRing = stroke._rawPredRing || null;
+  const isScreenSpace = coordSpace === 'screen';
 
   // STAGE 1: cattura coalesced puramente sincrona nel buffer rAF (zero dedup o filtri su pointermove)
   const queuedCount = capturePointerEventBatchToBuffer(e, pageData.canvas, {
@@ -473,9 +488,13 @@ export function moveInkStroke(pageData, e) {
       if (pt.pointerType === 'pen' && !pt._pressureFallback) {
         stroke._hasSeenRealPressure = true;
       }
+      if (rawRing && pt.pointerType === 'pen') {
+        recordPredictionRawPoint(rawRing, pt, isScreenSpace, rect?.scaleX || 1, rect?.scaleY || 1);
+      }
     }
   });
   if (queuedCount > 0) {
+    cancelPredictionIdleClear();
     scheduleFlush(pageData);
   }
 
@@ -490,12 +509,6 @@ export function moveInkStroke(pageData, e) {
     });
     if (delegatedWanted && presentationArea) {
       syncDelegatedInkPresenter(presentationArea, { enabled: true });
-      if (isDelegatedInkReady(presentationArea)) {
-        if (pageData._lastPredBBox) {
-          clearPredictions(pageData);
-        }
-        return;
-      }
     }
 
     if (!pipelineCfg.enablePrediction ||
@@ -511,7 +524,6 @@ export function moveInkStroke(pageData, e) {
     const latestStrokePt = stroke.points?.length
       ? stroke.points[stroke.points.length - 1]
       : null;
-    const rect = getCanvasRect(pageData.canvas);
     const hasPredicted = Array.isArray(predicted) && predicted.length > 0;
     let hasVisibleBridge = false;
     if (bridgePoints.length > 0 && latestStrokePt) {
@@ -524,25 +536,30 @@ export function moveInkStroke(pageData, e) {
           : null;
         const refX = refScreen ? refScreen.x : (latestStrokePt.x / (rect?.scaleX || 1));
         const refY = refScreen ? refScreen.y : (latestStrokePt.y / (rect?.scaleY || 1));
-        hasVisibleBridge = fastHypot(lastBridge.x - refX, lastBridge.y - refY) >= 0.75;
+        hasVisibleBridge = fastHypot(lastBridge.x - refX, lastBridge.y - refY) >= PREDICTION_SUBPIXEL_SKIP_PX;
       } else {
         hasVisibleBridge = fastHypot(
           bridgePoints[bridgePoints.length - 1].x - latestStrokePt.x,
           bridgePoints[bridgePoints.length - 1].y - latestStrokePt.y
-        ) >= (0.75 / Math.max(0.5, viewport.scale || 1.0));
+        ) >= (PREDICTION_SUBPIXEL_SKIP_PX / Math.max(0.5, viewport.scale || 1.0));
       }
     }
     const activeHoverSeed = (stroke.points.length < 3 && pipelineCfg.enableHoverPrediction && stroke._hoverPredSeed)
       ? stroke._hoverPredSeed
       : null;
-    if (hasPredicted || hasVisibleBridge || activeHoverSeed) {
+    const canKinematic = Boolean(
+      (rawRing && rawRing.count >= 2) ||
+      (stroke.points.length + bridgePoints.length) >= 2
+    );
+    if (hasPredicted || hasVisibleBridge || activeHoverSeed || canKinematic) {
       drawPredictions(pageData, hasPredicted ? predicted : [], rect, bridgePoints, {
         profile: cachedProfile,
         caps: cachedCaps,
         pressureCtx: cachedPressureCtx,
         scale: viewport.scale,
         hoverTrail: activeHoverSeed,
-        bridgeCoordSpace: coordSpace
+        bridgeCoordSpace: coordSpace,
+        rawRing
       });
     } else if (pageData._lastPredBBox) {
       clearPredictions(pageData);
@@ -577,6 +594,8 @@ export function endInkStroke(pageData) {
   const stroke = state.currentStroke;
   setNonEnumerable(stroke, '_lastRawPointerEvent', null);
   setNonEnumerable(stroke, '_hoverPredSeed', null);
+  setNonEnumerable(stroke, '_rawPredRing', null);
+  cancelPredictionIdleClear();
   let pts = stroke.points;
   const pipelineCfg = getInkPipelineConfig();
 

@@ -4,7 +4,11 @@ import assert from 'node:assert/strict';
 import { state } from '../../shared/core/state.js';
 import {
   PREDICTION_ALPHA,
+  PREDICTION_SUBPIXEL_SKIP_PX,
+  PREDICTION_MAX_ADVANCE_PX,
   acquirePredictionContext,
+  createPredictionRawRing,
+  recordPredictionRawPoint,
   computeDynamicPredictionHorizonMs,
   shouldSkipSubpixelPredictionRedraw,
   resolvePredictionDpr,
@@ -124,7 +128,7 @@ describe('prediction context & polyline bridging', () => {
       const { ops, pageData } = createMockPredPage();
       const rect = { left: 0, top: 0, width: PAGE_WIDTH, height: PAGE_HEIGHT };
 
-      // 1. Consistent forward motion -> draws lookahead beyond tip (117, 104), clamped <= 28px
+      // 1. Consistent forward motion -> draws lookahead beyond tip (117, 104), clamped <= PREDICTION_MAX_ADVANCE_PX (44px)
       state.currentStroke = {
         tool: 'pen',
         size: 3,
@@ -141,7 +145,7 @@ describe('prediction context & polyline bridging', () => {
       const forwardQuads = ops.filter((o) => o.op === 'quad');
       assert.ok(forwardQuads.length >= 2);
       const tip = forwardQuads[forwardQuads.length - 1];
-      assert.ok(tip.x > 117 && Math.hypot(tip.x - 117, tip.y - 104) <= 28.01);
+      assert.ok(tip.x > 117 && Math.hypot(tip.x - 117, tip.y - 104) <= PREDICTION_MAX_ADVANCE_PX + 0.01);
 
       // 2. Stationary micro-jitter (< 1.2px) must not emit fake lookahead
       clearPredictions(pageData);
@@ -188,9 +192,9 @@ describe('prediction context & polyline bridging', () => {
     const h240 = computeDynamicPredictionHorizonMs({ frameMedianDtMs: 4.17, stabilization: 0.30 });
     const h60Calligraphic = computeDynamicPredictionHorizonMs({ frameMedianDtMs: 16.67, stabilization: 0.95 });
 
-    assert.ok(h60 > 13 && h60 < 16, `expected ~14.7ms at 60Hz, got ${h60}`);
-    assert.ok(h120 > 6.8 && h120 < 9.0, `expected ~7.3ms at 120Hz, got ${h120}`);
-    assert.ok(h240 >= 6.5 && h240 <= h120, '240Hz stays bounded without overshoot');
+    assert.ok(h60 >= 22 && h60 <= 26, `expected ~24ms at 60Hz, got ${h60}`);
+    assert.ok(h120 >= 12 && h120 <= 15, `expected ~13ms at 120Hz, got ${h120}`);
+    assert.ok(h240 >= 8.5 && h240 <= h120, '240Hz stays bounded without overshoot');
     assert.ok(h60Calligraphic > h60 + 2.5, 'high calligraphic stabilizer compensates slightly with extended lookahead');
   });
 
@@ -219,7 +223,8 @@ describe('prediction context & polyline bridging', () => {
       assert.ok(ops.some((o) => o.op === 'quad'));
       assert.ok(pageData._lastPredBBox);
 
-      // 2. Sub-pixel tip delta (< 0.45 px) on same stroke without native predicted -> skipped completely
+      // 2. Sub-pixel tip delta (< 0.25 px) on same stroke without native predicted -> skipped completely
+      assert.equal(PREDICTION_SUBPIXEL_SKIP_PX, 0.25);
       const beforeSkip = ops.length;
       assert.equal(
         shouldSkipSubpixelPredictionRedraw(pageData, state.currentStroke, [{ x: 124.2, y: 104.1, timeStamp: 1020 }], false, 1),
@@ -228,7 +233,7 @@ describe('prediction context & polyline bridging', () => {
       drawPredictions(pageData, [], rect, [{ x: 124.2, y: 104.1, timeStamp: 1020 }], { scale: 1 });
       assert.equal(ops.length, beforeSkip);
 
-      // 3. Moving >= 0.45 px triggers single save/restore with merged clearRect + stroke
+      // 3. Moving >= 0.25 px triggers single save/restore with merged clearRect + stroke
       drawPredictions(pageData, [], rect, [{ x: 127, y: 106, timeStamp: 1024 }], { scale: 1 });
       const afterMoveOps = ops.slice(beforeSkip);
       assert.equal(afterMoveOps.filter((o) => o.op === 'save').length, 1);
@@ -390,7 +395,7 @@ describe('prediction context & polyline bridging', () => {
       assert.equal(moveOps[0].x, 120, 'prediction starts strictly at touchdown point, never backward in hover');
       assert.ok(lineOps.length >= 2);
       const tip = lineOps[lineOps.length - 1];
-      assert.ok(tip.x > 120 && tip.x <= 138.01, `expected forward clamped advance from x=120, got x=${tip.x}`);
+      assert.ok(tip.x > 120 && tip.x <= 140.01, `expected forward clamped advance from x=120, got x=${tip.x}`);
 
       // Sharp reversal between hover approach and touchdown must suppress prediction
       clearPredictions(pageData);
@@ -439,13 +444,90 @@ describe('prediction context & polyline bridging', () => {
       assert.equal(screenBridge[0].x, 216);
       assert.equal(screenBridge[0].y, 250);
       assert.equal(
-        shouldSkipSubpixelPredictionRedraw(pageData, state.currentStroke, [{ x: 216.2, y: 250.2 }], false, 2, 'screen'),
+        shouldSkipSubpixelPredictionRedraw(pageData, state.currentStroke, [{ x: 216.15, y: 250.15 }], false, 2, 'screen'),
         true
       );
       assert.equal(
-        shouldSkipSubpixelPredictionRedraw(pageData, state.currentStroke, [{ x: 217, y: 250 }], false, 2, 'screen'),
+        shouldSkipSubpixelPredictionRedraw(pageData, state.currentStroke, [{ x: 216.3, y: 250 }], false, 2, 'screen'),
         false
       );
+    } finally {
+      state.currentStroke = prevStroke;
+    }
+  });
+
+  it('keeps kinematic prediction active at 0% stabilization, bridges post-rAF raw tip, brakes on tight turns, and tops up short native events', () => {
+    const prevStroke = state.currentStroke;
+    try {
+      const { ops, pageData } = createMockPredPage();
+      const rect = { left: 0, top: 0, width: PAGE_WIDTH, height: PAGE_HEIGHT };
+
+      // 1. 0% stabilization without native getPredictedEvents still projects forward from filtered -> raw tip -> lookahead
+      const rawRing = createPredictionRawRing(4);
+      recordPredictionRawPoint(rawRing, { x: 100, y: 100, timeStamp: 1000 });
+      recordPredictionRawPoint(rawRing, { x: 112, y: 100, timeStamp: 1005 });
+      recordPredictionRawPoint(rawRing, { x: 126, y: 100, timeStamp: 1010 });
+      recordPredictionRawPoint(rawRing, { x: 140, y: 100, timeStamp: 1015 });
+
+      state.currentStroke = {
+        tool: 'pen',
+        size: 3,
+        color: '#000000',
+        opacity: 1.0,
+        stabilization: 0,
+        points: [
+          { x: 100, y: 100, pressure: 0.5, timeStamp: 1000 },
+          { x: 132, y: 100, pressure: 0.5, timeStamp: 1012 } // 8px behind raw tip 140
+        ]
+      };
+      drawPredictions(pageData, [], rect, [], { scale: 1, rawRing });
+      const zeroStabLines = ops.filter((o) => o.op === 'lineTo');
+      assert.ok(zeroStabLines.length >= 2, '0% stabilization projects through raw tip even with empty bridgePoints');
+      assert.equal(zeroStabLines[0].x, 140, 'first post-rAF bridge step reaches unfiltered raw tip 140');
+      const fastEndX = zeroStabLines[zeroStabLines.length - 1].x;
+      assert.ok(fastEndX > 168 && fastEndX <= 140 + PREDICTION_MAX_ADVANCE_PX + 0.01, `expected extended fast advance beyond 28px (got ${fastEndX - 140})`);
+
+      // 2. Tight corner brakes advance sharply vs straight run at same speed
+      clearPredictions(pageData);
+      ops.length = 0;
+      const cornerRing = createPredictionRawRing(4);
+      recordPredictionRawPoint(cornerRing, { x: 100, y: 100, timeStamp: 2000 });
+      recordPredictionRawPoint(cornerRing, { x: 120, y: 100, timeStamp: 2005 });
+      recordPredictionRawPoint(cornerRing, { x: 122, y: 118, timeStamp: 2010 });
+      state.currentStroke = {
+        tool: 'pen',
+        size: 3,
+        color: '#000000',
+        opacity: 1.0,
+        stabilization: 0.30,
+        points: [{ x: 122, y: 118, pressure: 0.5, timeStamp: 2010 }]
+      };
+      drawPredictions(pageData, [], rect, [], { scale: 1, rawRing: cornerRing });
+      const cornerQuads = ops.filter((o) => o.op === 'quad');
+      const cornerTip = cornerQuads.length ? cornerQuads[cornerQuads.length - 1] : { x: 122, y: 118 };
+      const cornerAdvance = Math.hypot(cornerTip.x - 122, cornerTip.y - 118);
+      assert.ok(cornerAdvance < 10, `tight 84-deg turn should brake lookahead strongly (got ${cornerAdvance})`);
+
+      // 3. Short native predicted event (+4ms) is completed smoothly toward target horizon (~24.5ms)
+      clearPredictions(pageData);
+      ops.length = 0;
+      const shortRing = createPredictionRawRing(4);
+      recordPredictionRawPoint(shortRing, { x: 100, y: 100, timeStamp: 3000 });
+      recordPredictionRawPoint(shortRing, { x: 112, y: 100, timeStamp: 3005 });
+      recordPredictionRawPoint(shortRing, { x: 124, y: 100, timeStamp: 3010 });
+      state.currentStroke = {
+        tool: 'pen',
+        size: 3,
+        color: '#000000',
+        opacity: 1.0,
+        stabilization: 0.30,
+        points: [{ x: 124, y: 100, pressure: 0.5, timeStamp: 3010 }]
+      };
+      const shortPredicted = [{ clientX: 132, clientY: 100, timeStamp: 3014 }];
+      drawPredictions(pageData, shortPredicted, rect, [], { scale: 1, rawRing: shortRing });
+      const topUpQuads = ops.filter((o) => o.op === 'quad');
+      const topUpTip = topUpQuads[topUpQuads.length - 1];
+      assert.ok(topUpTip.x > 145, `expected short +4ms native prediction (x=132) to be topped up along tangent (got x=${topUpTip.x})`);
     } finally {
       state.currentStroke = prevStroke;
     }

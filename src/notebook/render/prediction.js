@@ -15,6 +15,9 @@ import {
 import { getPressureParams, computePredictionWidth } from '../tools/ink/pen-style.js';
 
 export const PREDICTION_ALPHA = 0.80;
+export const PREDICTION_SUBPIXEL_SKIP_PX = 0.25;
+export const PREDICTION_SUBPIXEL_SKIP_SQ = PREDICTION_SUBPIXEL_SKIP_PX * PREDICTION_SUBPIXEL_SKIP_PX;
+export const PREDICTION_MAX_ADVANCE_PX = 44;
 
 export function acquirePredictionContext(canvas) {
   if (!canvas || typeof canvas.getContext !== 'function') return null;
@@ -25,10 +28,64 @@ export function acquirePredictionContext(canvas) {
   }
 }
 
+export function createPredictionRawRing(capacity = 4) {
+  const cap = Math.max(2, capacity | 0);
+  return {
+    cap,
+    head: 0,
+    count: 0,
+    xs: new Float64Array(cap),
+    ys: new Float64Array(cap),
+    ts: new Float64Array(cap)
+  };
+}
+
+export function recordPredictionRawPoint(
+  ring,
+  pt,
+  isScreen = false,
+  rectScaleX = 1.0,
+  rectScaleY = 1.0,
+  minMovePagePx = 0.12
+) {
+  if (!ring || !pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+  const sx = Number.isFinite(rectScaleX) && rectScaleX > 0 ? rectScaleX : 1.0;
+  const sy = Number.isFinite(rectScaleY) && rectScaleY > 0 ? rectScaleY : 1.0;
+  const px = isScreen ? (pt.x * sx) : pt.x;
+  const py = isScreen ? (pt.y * sy) : pt.y;
+  const ts = Number.isFinite(pt.timeStamp) && pt.timeStamp > 0 ? pt.timeStamp : 0;
+  const cap = ring.cap;
+
+  if (ring.count > 0) {
+    const lastIdx = (ring.head - 1 + cap) % cap;
+    const prevTs = ring.ts[lastIdx];
+    if (ts > 0 && prevTs > 0 && ts < prevTs) {
+      ring.head = 0;
+      ring.count = 0;
+    } else {
+      const dx = px - ring.xs[lastIdx];
+      const dy = py - ring.ys[lastIdx];
+      if (dx * dx + dy * dy < minMovePagePx * minMovePagePx) {
+        ring.xs[lastIdx] = px;
+        ring.ys[lastIdx] = py;
+        if (ts > 0) ring.ts[lastIdx] = ts;
+        return true;
+      }
+    }
+  }
+
+  ring.xs[ring.head] = px;
+  ring.ys[ring.head] = py;
+  ring.ts[ring.head] = ts;
+  ring.head = (ring.head + 1) % cap;
+  if (ring.count < cap) ring.count++;
+  return true;
+}
+
 /**
  * Calcola dinamicamente l'orizzonte temporale (ms) della predizione cinematica
- * in base al frame rate reale dello schermo (es. ~16.7ms a 60Hz vs ~8.3ms a 120Hz)
- * e all'eventuale ritardo intenzionale dello stabilizzatore live nella fascia alta.
+ * verso la latenza reale end-to-end del canvas (~1,45x il tempo frame: ~24ms a 60Hz,
+ * ~13ms a 120Hz) con piccolo compenso extra ai livelli alti di stabilizzazione.
  */
 export function computeDynamicPredictionHorizonMs({
   frameMedianDtMs = null,
@@ -38,11 +95,11 @@ export function computeDynamicPredictionHorizonMs({
   const baseFrameDt = (Number.isFinite(frameMedianDtMs) && frameMedianDtMs >= 3.5 && frameMedianDtMs <= 34)
     ? frameMedianDtMs
     : (Number.isFinite(defaultDtMs) && defaultDtMs >= 3.5 && defaultDtMs <= 34 ? defaultDtMs : 16.67);
-  let horizon = Math.min(20, Math.max(6.5, baseFrameDt * 0.88));
+  let horizon = Math.min(28, Math.max(9.0, baseFrameDt * 1.38 + 1.5));
   const stab = Math.max(0, Math.min(1, Number.isFinite(stabilization) ? stabilization : 0));
-  if (stab > 0.65) {
-    const extraFrac = (stab - 0.65) / 0.35;
-    horizon += extraFrac * Math.min(5.0, baseFrameDt * 0.28);
+  if (stab > 0.30) {
+    const extraFrac = (stab - 0.30) / 0.70;
+    horizon += Math.pow(extraFrac, 1.3) * Math.min(7.5, baseFrameDt * 0.42);
   }
   return Math.round(horizon * 100) / 100;
 }
@@ -50,9 +107,9 @@ export function computeDynamicPredictionHorizonMs({
 let _predCap = 64;
 let _predPtsX = new Float64Array(_predCap);
 let _predPtsY = new Float64Array(_predCap);
-const _kinTrailX = new Float64Array(12);
-const _kinTrailY = new Float64Array(12);
-const _kinTrailTs = new Float64Array(12);
+const _kinTrailX = new Float64Array(16);
+const _kinTrailY = new Float64Array(16);
+const _kinTrailTs = new Float64Array(16);
 
 function _ensurePredCapacity(needed) {
   if (needed <= _predCap) return;
@@ -65,27 +122,23 @@ function _ensurePredCapacity(needed) {
   _predPtsY = nextY;
 }
 
-function _appendKinematicScratch(
-  ptsCount,
+function _populateKinematicTrail({
   strokePoints,
   bridgePoints,
-  horizonMs,
-  maxAdvancePx = 28,
-  minStepPx = 1.2,
   hoverTrail = null,
-  scale = 1.0,
+  rawRing = null,
   bridgeCoordSpace = 'page',
   bridgeScaleX = 1.0,
-  bridgeScaleY = 1.0
-) {
+  bridgeScaleY = 1.0,
+  invScale = 1.0
+}) {
   let n = 0;
-  const invScale = 1 / Math.max(0.5, Number.isFinite(scale) ? scale : 1.0);
-  const effMinStepPx = minStepPx * invScale;
-  const effMaxAdvCap = maxAdvancePx * invScale;
   const strokeLen = Array.isArray(strokePoints) ? strokePoints.length : 0;
   const bridgeLen = Array.isArray(bridgePoints) ? bridgePoints.length : 0;
+  const rawCount = rawRing && rawRing.count > 0 ? rawRing.count : 0;
   const isScreenBridge = bridgeCoordSpace === 'screen';
-  const useHoverSeed = (strokeLen + bridgeLen) < 3 && Array.isArray(hoverTrail) && hoverTrail.length >= 2;
+  const totalContactCount = Math.max(strokeLen, rawCount) + bridgeLen;
+  const useHoverSeed = totalContactCount < 3 && Array.isArray(hoverTrail) && hoverTrail.length >= 2;
 
   if (useHoverSeed) {
     const start = Math.max(0, hoverTrail.length - 4);
@@ -100,7 +153,21 @@ function _appendKinematicScratch(
     }
   }
 
-  if (strokeLen > 0) {
+  if (rawCount >= 2 || (useHoverSeed && rawCount >= 1)) {
+    const cap = rawRing.cap;
+    const startIdx = (rawRing.head - rawCount + cap) % cap;
+    for (let i = 0; i < rawCount; i++) {
+      const slot = (startIdx + i) % cap;
+      const rx = rawRing.xs[slot];
+      const ry = rawRing.ys[slot];
+      if (Number.isFinite(rx) && Number.isFinite(ry)) {
+        _kinTrailX[n] = rx;
+        _kinTrailY[n] = ry;
+        _kinTrailTs[n] = rawRing.ts[slot] > 0 ? rawRing.ts[slot] : NaN;
+        n++;
+      }
+    }
+  } else if (strokeLen > 0) {
     const start = Math.max(0, strokeLen - 4);
     for (let i = start; i < strokeLen; i++) {
       const p = strokePoints[i];
@@ -112,21 +179,43 @@ function _appendKinematicScratch(
       }
     }
   }
+
   if (bridgeLen > 0) {
     const start = Math.max(0, bridgeLen - 4);
     for (let i = start; i < bridgeLen; i++) {
       const p = bridgePoints[i];
-      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-        _kinTrailX[n] = isScreenBridge ? (p.x * bridgeScaleX) : p.x;
-        _kinTrailY[n] = isScreenBridge ? (p.y * bridgeScaleY) : p.y;
-        _kinTrailTs[n] = Number.isFinite(p.timeStamp) ? p.timeStamp : NaN;
-        n++;
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const bx = isScreenBridge ? (p.x * bridgeScaleX) : p.x;
+      const by = isScreenBridge ? (p.y * bridgeScaleY) : p.y;
+      if (n > 0) {
+        const lastX = _kinTrailX[n - 1];
+        const lastY = _kinTrailY[n - 1];
+        if (Math.hypot(bx - lastX, by - lastY) < 0.1 * invScale) {
+          continue;
+        }
       }
+      _kinTrailX[n] = bx;
+      _kinTrailY[n] = by;
+      _kinTrailTs[n] = Number.isFinite(p.timeStamp) ? p.timeStamp : NaN;
+      n++;
     }
   }
 
-  if (n < 2) return ptsCount;
+  return { n, useHoverSeed };
+}
 
+function _computeKinematicAdvance(
+  n,
+  useHoverSeed,
+  horizonMs,
+  maxAdvancePx = PREDICTION_MAX_ADVANCE_PX,
+  minStepPx = 1.0,
+  invScale = 1.0
+) {
+  if (n < 2) return null;
+
+  const effMinStepPx = minStepPx * invScale;
+  const effMaxAdvCap = maxAdvancePx * invScale;
   const currX = _kinTrailX[n - 1];
   const currY = _kinTrailY[n - 1];
   let refIdx = n - 2;
@@ -134,60 +223,215 @@ function _appendKinematicScratch(
   let dy = currY - _kinTrailY[refIdx];
   let stepDist = Math.hypot(dx, dy);
 
-  if (useHoverSeed && stepDist < effMinStepPx && n >= 3) {
-    // Al touchdown la punta può coincidere quasi esattamente con l'ultimo hover: risaliamo al campione precedente
-    refIdx = n - 3;
-    dx = currX - _kinTrailX[refIdx];
-    dy = currY - _kinTrailY[refIdx];
-    stepDist = Math.hypot(dx, dy);
+  if (stepDist < effMinStepPx && n >= 3) {
+    const altDx = currX - _kinTrailX[n - 3];
+    const altDy = currY - _kinTrailY[n - 3];
+    const altDist = Math.hypot(altDx, altDy);
+    if (useHoverSeed || altDist >= effMinStepPx) {
+      refIdx = n - 3;
+      dx = altDx;
+      dy = altDy;
+      stepDist = altDist;
+    }
   }
-  if (stepDist < effMinStepPx) return ptsCount;
+  if (stepDist < effMinStepPx) return null;
 
-  let accelX = 0;
-  let accelY = 0;
+  const t1 = _kinTrailTs[n - 1];
+  const t0 = _kinTrailTs[refIdx];
+  const hasTs1 = Number.isFinite(t1) && Number.isFinite(t0) && t1 > t0;
+  const dt1 = hasTs1 ? Math.min(56, Math.max(2, t1 - t0)) : 16.67;
+
   let dirScale = 1.0;
+  let accelScale = 1.0;
+  let vx = dx / dt1;
+  let vy = dy / dt1;
+  const speed1 = stepDist / dt1;
+
   if (refIdx >= 1) {
     const pdx = _kinTrailX[refIdx] - _kinTrailX[refIdx - 1];
     const pdy = _kinTrailY[refIdx] - _kinTrailY[refIdx - 1];
     const prevDist = Math.hypot(pdx, pdy);
-    if (prevDist >= 0.5 * invScale) {
+    if (prevDist >= 0.45 * invScale) {
       const dot = (dx * pdx + dy * pdy) / (stepDist * prevDist);
-      if (dot < (useHoverSeed ? 0.15 : -0.25)) return ptsCount;
-      if (dot < 0.35) dirScale = 0.45;
-      if (!useHoverSeed) {
-        accelX = (dx - pdx) * 0.22;
-        accelY = (dy - pdy) * 0.22;
+      if (dot < (useHoverSeed ? 0.15 : -0.15)) return null;
+      if (dot < 0.85) {
+        const turnNorm = Math.max(0, Math.min(1, (dot + 0.15) / 1.0));
+        dirScale = Math.pow(turnNorm, 1.55);
+      }
+
+      if (!useHoverSeed && refIdx >= 2) {
+        const p2dx = _kinTrailX[refIdx - 1] - _kinTrailX[refIdx - 2];
+        const p2dy = _kinTrailY[refIdx - 1] - _kinTrailY[refIdx - 2];
+        const prev2Dist = Math.hypot(p2dx, p2dy);
+        if (prev2Dist >= 0.45 * invScale) {
+          const dot3 = (dx * p2dx + dy * p2dy) / (stepDist * prev2Dist);
+          if (dot3 < 0.70) {
+            const turn3 = Math.pow(Math.max(0, (dot3 + 0.35) / 1.05), 1.3);
+            if (turn3 < dirScale) dirScale = turn3;
+          }
+        }
+      }
+
+      const tp = _kinTrailTs[refIdx - 1];
+      const hasTs0 = hasTs1 && Number.isFinite(t0) && Number.isFinite(tp) && t0 > tp;
+      const dt0 = hasTs0 ? Math.min(56, Math.max(2, t0 - tp)) : dt1;
+      const v0x = pdx / dt0;
+      const v0y = pdy / dt0;
+      const speed0 = prevDist / dt0;
+
+      if (hasTs0 && speed0 > 1e-4 && speed1 < speed0 * 0.90) {
+        accelScale = Math.max(0.22, Math.min(1.0, (speed1 / speed0) * 1.05));
+      } else if (!useHoverSeed) {
+        vx = vx * 0.72 + v0x * 0.28;
+        vy = vy * 0.72 + v0y * 0.28;
+        if (dot >= 0.82 && speed1 > speed0) {
+          vx += (v1xSafe(dx, dt1) - v0x) * 0.18;
+          vy += (v1xSafe(dy, dt1) - v0y) * 0.18;
+        }
       }
     }
   }
 
   const effHorizon = useHoverSeed ? (horizonMs * 0.80) : horizonMs;
-  const effMaxAdvance = useHoverSeed ? Math.min(effMaxAdvCap, 18 * invScale) : effMaxAdvCap;
+  const baseMaxAdv = useHoverSeed ? Math.min(effMaxAdvCap, 20 * invScale) : effMaxAdvCap;
+  const effMaxAdvance = baseMaxAdv * (0.25 + 0.75 * dirScale) * accelScale;
 
-  let projScale = 0.85;
-  const t1 = _kinTrailTs[n - 1];
-  const t0 = _kinTrailTs[refIdx];
-  if (Number.isFinite(t1) && Number.isFinite(t0) && t1 > t0) {
-    const dt = Math.min(64, Math.max(2, t1 - t0));
-    projScale = Math.min(1.6, Math.max(0.35, effHorizon / dt));
+  let advX;
+  let advY;
+  if (hasTs1) {
+    advX = vx * effHorizon * dirScale * accelScale;
+    advY = vy * effHorizon * dirScale * accelScale;
+  } else {
+    const projScale = Math.min(2.0, Math.max(0.45, effHorizon / 16.67));
+    advX = dx * projScale * dirScale * accelScale;
+    advY = dy * projScale * dirScale * accelScale;
   }
 
-  let advX = (dx + accelX) * projScale * dirScale;
-  let advY = (dy + accelY) * projScale * dirScale;
   const advLen = Math.hypot(advX, advY);
-  if (advLen < 1.2 * invScale) return ptsCount;
+  if (advLen < 0.75 * invScale) return null;
   if (advLen > effMaxAdvance) {
     const s = effMaxAdvance / advLen;
     advX *= s;
     advY *= s;
   }
 
+  return { currX, currY, advX, advY, vx, vy, dirScale, accelScale, effMaxAdvance };
+}
+
+function v1xSafe(d, dt) {
+  return d / Math.max(2, dt);
+}
+
+function _appendKinematicScratch(
+  ptsCount,
+  strokePoints,
+  bridgePoints,
+  horizonMs,
+  maxAdvancePx = PREDICTION_MAX_ADVANCE_PX,
+  minStepPx = 1.0,
+  hoverTrail = null,
+  scale = 1.0,
+  bridgeCoordSpace = 'page',
+  bridgeScaleX = 1.0,
+  bridgeScaleY = 1.0,
+  rawRing = null
+) {
+  const invScale = 1 / Math.max(0.5, Number.isFinite(scale) ? scale : 1.0);
+  const { n, useHoverSeed } = _populateKinematicTrail({
+    strokePoints,
+    bridgePoints,
+    hoverTrail,
+    rawRing,
+    bridgeCoordSpace,
+    bridgeScaleX,
+    bridgeScaleY,
+    invScale
+  });
+  const adv = _computeKinematicAdvance(n, useHoverSeed, horizonMs, maxAdvancePx, minStepPx, invScale);
+  if (!adv) return ptsCount;
+
   _ensurePredCapacity(ptsCount + 2);
-  _predPtsX[ptsCount] = currX + advX * 0.5;
-  _predPtsY[ptsCount] = currY + advY * 0.5;
-  _predPtsX[ptsCount + 1] = currX + advX;
-  _predPtsY[ptsCount + 1] = currY + advY;
+  _predPtsX[ptsCount] = adv.currX + adv.advX * 0.5;
+  _predPtsY[ptsCount] = adv.currY + adv.advY * 0.5;
+  _predPtsX[ptsCount + 1] = adv.currX + adv.advX;
+  _predPtsY[ptsCount + 1] = adv.currY + adv.advY;
   return ptsCount + 2;
+}
+
+function _appendNativePredictedContinuation(
+  ptsCount,
+  startAnchorX,
+  startAnchorY,
+  remainingMs,
+  strokePoints,
+  bridgePoints,
+  rawRing,
+  scale = 1.0,
+  bridgeCoordSpace = 'page',
+  bridgeScaleX = 1.0,
+  bridgeScaleY = 1.0
+) {
+  if (!(remainingMs >= 2.5) || ptsCount < 2) return ptsCount;
+  const invScale = 1 / Math.max(0.5, Number.isFinite(scale) ? scale : 1.0);
+  const { n, useHoverSeed } = _populateKinematicTrail({
+    strokePoints,
+    bridgePoints,
+    hoverTrail: null,
+    rawRing,
+    bridgeCoordSpace,
+    bridgeScaleX,
+    bridgeScaleY,
+    invScale
+  });
+  if (useHoverSeed || n < 2) return ptsCount;
+
+  const kin = _computeKinematicAdvance(n, false, remainingMs, PREDICTION_MAX_ADVANCE_PX, 1.0, invScale);
+  if (!kin) return ptsCount;
+
+  const tailX = _predPtsX[ptsCount - 1];
+  const tailY = _predPtsY[ptsCount - 1];
+  const prevX = _predPtsX[ptsCount - 2];
+  const prevY = _predPtsY[ptsCount - 2];
+  const tdx = tailX - prevX;
+  const tdy = tailY - prevY;
+  const tDist = Math.hypot(tdx, tdy);
+  const nativeDist = Math.hypot(tailX - startAnchorX, tailY - startAnchorY);
+  const remainingBudget = Math.max(0, kin.effMaxAdvance - nativeDist);
+  if (remainingBudget < 1.2 * invScale) return ptsCount;
+
+  let dirX = kin.advX;
+  let dirY = kin.advY;
+  const kinLen = Math.hypot(dirX, dirY);
+  if (kinLen <= 1e-4) return ptsCount;
+
+  if (tDist >= 0.4 * invScale) {
+    const dot = (tdx * dirX + tdy * dirY) / (tDist * kinLen);
+    if (dot < 0.25) return ptsCount;
+    const uxT = tdx / tDist;
+    const uyT = tdy / tDist;
+    const uxK = dirX / kinLen;
+    const uyK = dirY / kinLen;
+    const bx = uxT * 0.6 + uxK * 0.4;
+    const by = uyT * 0.6 + uyK * 0.4;
+    const bLen = Math.hypot(bx, by);
+    if (bLen > 1e-4) {
+      dirX = (bx / bLen) * kinLen;
+      dirY = (by / bLen) * kinLen;
+    }
+  }
+
+  const extLen = Math.hypot(dirX, dirY);
+  if (extLen > remainingBudget) {
+    const s = remainingBudget / extLen;
+    dirX *= s;
+    dirY *= s;
+  }
+  if (Math.hypot(dirX, dirY) < 1.0 * invScale) return ptsCount;
+
+  _ensurePredCapacity(ptsCount + 1);
+  _predPtsX[ptsCount] = tailX + dirX;
+  _predPtsY[ptsCount] = tailY + dirY;
+  return ptsCount + 1;
 }
 
 export function shouldSkipSubpixelPredictionRedraw(pageData, stroke, bridgePoints, hasNativePredicted, vpScale = 1, bridgeCoordSpace = 'page') {
@@ -200,10 +444,10 @@ export function shouldSkipSubpixelPredictionRedraw(pageData, stroke, bridgePoint
   const dx = tip.x - pageData._lastPredTipX;
   const dy = tip.y - pageData._lastPredTipY;
   if (bridgeCoordSpace === 'screen') {
-    return (dx * dx + dy * dy) < 0.2025;
+    return (dx * dx + dy * dy) < PREDICTION_SUBPIXEL_SKIP_SQ;
   }
   const scale = Number.isFinite(vpScale) && vpScale > 0 ? vpScale : 1;
-  return (dx * dx + dy * dy) * (scale * scale) < 0.2025;
+  return (dx * dx + dy * dy) * (scale * scale) < PREDICTION_SUBPIXEL_SKIP_SQ;
 }
 
 function _getPredictionDpr(profile = null, caps = null) {
@@ -443,11 +687,13 @@ export function drawPredictions(pageData, events, rect, bridgePoints = null, opt
   const rectScaleX = hasRectScale ? (PAGE_WIDTH / r.width) : 1;
   const rectScaleY = hasRectScale ? (PAGE_HEIGHT / r.height) : 1;
   const isScreenBridge = bridgeCoordSpace === 'screen';
+  const invScale = 1 / Math.max(0.5, Number.isFinite(opts?.scale) ? opts.scale : 1.0);
+  const rawRing = opts?.rawRing || stroke._rawPredRing || null;
 
   const last = stroke.points[stroke.points.length - 1];
   const bridgeLen = Array.isArray(bridgePoints) ? bridgePoints.length : 0;
   const predLen = hasNativePredicted ? events.length : 0;
-  _ensurePredCapacity(1 + bridgeLen + predLen + 2);
+  _ensurePredCapacity(2 + bridgeLen + predLen + 3);
 
   _predPtsX[0] = last.x;
   _predPtsY[0] = last.y;
@@ -456,6 +702,7 @@ export function drawPredictions(pageData, events, rect, bridgePoints = null, opt
   let maxX = last.x;
   let minY = last.y;
   let maxY = last.y;
+  let lastRealTs = Number.isFinite(last.timeStamp) && last.timeStamp > 0 ? last.timeStamp : 0;
 
   if (bridgeLen > 0) {
     for (let i = 0; i < bridgeLen; i++) {
@@ -470,50 +717,84 @@ export function drawPredictions(pageData, events, rect, bridgePoints = null, opt
       if (bx > maxX) maxX = bx;
       if (by < minY) minY = by;
       if (by > maxY) maxY = by;
+      if (Number.isFinite(bp.timeStamp) && bp.timeStamp > 0) {
+        lastRealTs = bp.timeStamp;
+      }
+    }
+  } else if (rawRing && rawRing.count > 0) {
+    const rawIdx = (rawRing.head - 1 + rawRing.cap) % rawRing.cap;
+    const rawTipX = rawRing.xs[rawIdx];
+    const rawTipY = rawRing.ys[rawIdx];
+    const rawTipTs = rawRing.ts[rawIdx];
+    if (rawTipTs > 0) lastRealTs = rawTipTs;
+    if (Number.isFinite(rawTipX) && Number.isFinite(rawTipY)) {
+      const lagDist = Math.hypot(rawTipX - last.x, rawTipY - last.y);
+      if (lagDist >= PREDICTION_SUBPIXEL_SKIP_PX * invScale && lagDist <= 80 * invScale) {
+        _predPtsX[ptsCount] = rawTipX;
+        _predPtsY[ptsCount] = rawTipY;
+        ptsCount++;
+        if (rawTipX < minX) minX = rawTipX;
+        if (rawTipX > maxX) maxX = rawTipX;
+        if (rawTipY < minY) minY = rawTipY;
+        if (rawTipY > maxY) maxY = rawTipY;
+      }
     }
   }
 
-  if (predLen > 0) {
-    if (hasRectScale) {
-      for (let i = 0; i < predLen; i++) {
-        const ev = events[i];
-        if (!ev || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) continue;
-        const x = (ev.clientX - r.left) * rectScaleX;
-        const y = (ev.clientY - r.top) * rectScaleY;
-        _predPtsX[ptsCount] = x;
-        _predPtsY[ptsCount] = y;
-        ptsCount++;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+  if (rawRing && rawRing.count > 0) {
+    const rawIdx = (rawRing.head - 1 + rawRing.cap) % rawRing.cap;
+    const rawTipTs = rawRing.ts[rawIdx];
+    if (rawTipTs > lastRealTs) lastRealTs = rawTipTs;
+  }
+
+  const anchorTipX = _predPtsX[ptsCount - 1];
+  const anchorTipY = _predPtsY[ptsCount - 1];
+
+  let predAdded = 0;
+  let lastPredTs = 0;
+  if (predLen > 0 && hasRectScale) {
+    for (let i = 0; i < predLen; i++) {
+      const ev = events[i];
+      if (!ev || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) continue;
+      const x = (ev.clientX - r.left) * rectScaleX;
+      const y = (ev.clientY - r.top) * rectScaleY;
+      _predPtsX[ptsCount] = x;
+      _predPtsY[ptsCount] = y;
+      ptsCount++;
+      predAdded++;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (Number.isFinite(ev.timeStamp) && ev.timeStamp > lastPredTs) {
+        lastPredTs = ev.timeStamp;
       }
     }
   }
 
   const stabLevel = stroke.stabilization != null ? stroke.stabilization : (state.stabilization ?? 0.30);
   const hoverTrail = opts?.hoverTrail || null;
-  const hasHoverSeed = Array.isArray(hoverTrail) && hoverTrail.length >= 2 && (stroke.points.length + bridgeLen) < 3;
+  const horizonMs = computeDynamicPredictionHorizonMs({
+    frameMedianDtMs: caps.frameMedianDtMs,
+    defaultDtMs: profile.stabilizer.defaultDtMs,
+    stabilization: stabLevel
+  });
 
-  if (!hasNativePredicted && (stabLevel >= 0.005 || hasHoverSeed)) {
-    const horizonMs = computeDynamicPredictionHorizonMs({
-      frameMedianDtMs: caps.frameMedianDtMs,
-      defaultDtMs: profile.stabilizer.defaultDtMs,
-      stabilization: stabLevel
-    });
+  if (predAdded === 0) {
     const prevCount = ptsCount;
     ptsCount = _appendKinematicScratch(
       ptsCount,
       stroke.points,
       bridgePoints,
       horizonMs,
-      28,
-      1.2,
+      PREDICTION_MAX_ADVANCE_PX,
+      1.0,
       hoverTrail,
       opts?.scale || 1.0,
       bridgeCoordSpace,
       rectScaleX,
-      rectScaleY
+      rectScaleY,
+      rawRing
     );
     for (let i = prevCount; i < ptsCount; i++) {
       const kx = _predPtsX[i];
@@ -522,6 +803,35 @@ export function drawPredictions(pageData, events, rect, bridgePoints = null, opt
       if (kx > maxX) maxX = kx;
       if (ky < minY) minY = ky;
       if (ky > maxY) maxY = ky;
+    }
+  } else if (lastPredTs > 0 && lastRealTs > 0) {
+    const coveredMs = lastPredTs > lastRealTs
+      ? (lastPredTs - lastRealTs)
+      : (predAdded <= 2 ? Math.min(horizonMs * 0.5, 4 * predAdded) : horizonMs);
+    const remainingMs = horizonMs - coveredMs;
+    if (remainingMs >= 2.5) {
+      const prevCount = ptsCount;
+      ptsCount = _appendNativePredictedContinuation(
+        ptsCount,
+        anchorTipX,
+        anchorTipY,
+        remainingMs,
+        stroke.points,
+        bridgePoints,
+        rawRing,
+        opts?.scale || 1.0,
+        bridgeCoordSpace,
+        rectScaleX,
+        rectScaleY
+      );
+      for (let i = prevCount; i < ptsCount; i++) {
+        const kx = _predPtsX[i];
+        const ky = _predPtsY[i];
+        if (kx < minX) minX = kx;
+        if (kx > maxX) maxX = kx;
+        if (ky < minY) minY = ky;
+        if (ky > maxY) maxY = ky;
+      }
     }
   }
 

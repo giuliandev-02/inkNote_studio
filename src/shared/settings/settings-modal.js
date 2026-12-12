@@ -230,6 +230,7 @@ function _syncModalControlsFromSettings(s) {
 
   _setValue('baseJitterStrengthSlider',  s.baseJitterStrength != null ? s.baseJitterStrength : DEFAULT_SETTINGS.baseJitterStrength);
   _syncBaseJitterStrengthState(pipe.enableBaseMicroJitterFilter !== false);
+  _syncHoverPredictionState(pipe.enablePrediction !== false);
 
   _setValue('curveInterpolationSelect',  s.curveInterpolation || 'catmull-rom');
   _setValue('curveTensionSlider',        Math.round((s.curveTension != null ? s.curveTension : 0.5) * 100));
@@ -399,6 +400,22 @@ function _syncBaseJitterStrengthState(enabled) {
   if (row) row.classList.toggle('opacity-50', !enabled);
   if (slider) slider.disabled = !enabled;
 }
+function _syncHoverPredictionState(enabled) {
+  const row = document.getElementById('settingPipeHoverPredictionRow');
+  const cb = document.getElementById('settingPipeHoverPrediction');
+  const desc = document.getElementById('settingPipeHoverPredictionDesc');
+  if (row) {
+    row.classList.toggle('opacity-50', !enabled);
+    row.classList.toggle('cursor-not-allowed', !enabled);
+    row.classList.toggle('cursor-pointer', enabled);
+  }
+  if (cb) cb.disabled = !enabled;
+  if (desc) {
+    desc.textContent = enabled
+      ? 'Usa la traiettoria in avvicinamento prima del tocco per anticipare l\'attacco (solo anteprima, mai salvata).'
+      : 'Disattivata perché dipende da "Predizione punta a schermo" (la tua scelta resta salvata).';
+  }
+}
 
 function _refreshLabels() {
   const s = getSettings();
@@ -499,6 +516,8 @@ function _bindAll() {
       const checked = !!e.target.checked;
       if (key === 'enableBaseMicroJitterFilter') {
         _syncBaseJitterStrengthState(checked);
+      } else if (key === 'enablePrediction') {
+        _syncHoverPredictionState(checked);
       }
       const current = getSettings().inkPipeline || DEFAULT_SETTINGS.inkPipeline;
       updateSettings({

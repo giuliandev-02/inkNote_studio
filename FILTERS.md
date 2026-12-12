@@ -22,7 +22,7 @@ I controlli della scrittura sono suddivisi in due aree complementari:
      - **Auto-range pressione stilo** *(attivo di default)*
      - **Pallino puntatore della penna** *(attivo di default)*
      - **Spessore costante sullo schermo** *(disattivo di default: mantiene costante sullo schermo la larghezza del tratto a qualsiasi zoom)*
-     - **Inchiostro delegato di sistema (bassa latenza)** *(disattivo di default)*
+     - **Inchiostro delegato di sistema (bassa latenza)** *(disattivo di default: viene eseguito insieme all'anteprima dell'app per confronto diretto)*
      - **Sezione `Moduli permanenti sui punti salvati`**: interruttori per i filtri permanenti sulle coordinate salvate, inclusa la regolazione **Intensità anti-jitter** (`0–100`, predefinito `50`) sotto **Filtro base anti-jitter micro-tremolii**.
      - **Sezione `Rendering curve e anteprima (solo visualizzazione)`**: scelta **Interpolazione curve (nuovi tratti)** (`Catmull-Rom centripeta`, `Cardinal Spline` con **Tensione Cardinal**, `Quadratica morbida`, `Lineare`) e interruttori di predizione.
    - **Scheda `Inchiostro`**:
@@ -42,11 +42,11 @@ Ogni tratto attraversa gli stadi seguenti **esattamente in quest'ordine**. I nom
    - *Nota*: indipendentemente da questa spunta, avvicinando la punta dello stilo al foglio il sistema blocca automaticamente scroll e zoom accidentali con il palmo o le dita.
 
 2. **Inchiostro delegato di sistema (bassa latenza)** *(Impostazioni → Input & Penna, opzionale)*
-   - Se supportato dal browser/OS e attivo, affida al sistema operativo l'anteprima diretta dei prossimi millimetri di penna/stilografica per ridurre al minimo il ritardo visivo. Disattivandolo si usa esclusivamente la predizione interna dell'app.
+   - Se supportato dal browser/OS e attivo, attiva la scia hardware diretta del sistema operativo per penna e stilografica **insieme** alla predizione dell'app, permettendo un confronto visivo immediato fianco a fianco. Disattivandolo si usa esclusivamente la predizione interna dell'app.
 
-3. **Predizione pre-contatto da hover** + **Predizione punta a schermo** *(Impostazioni → Input & Penna → Moduli pipeline)*
-   - **Predizione pre-contatto da hover**: osserva il movimento in aria dello stilo pochi millimetri sopra lo schermo per anticipare la direzione iniziale al momento del tocco (è solo grafica temporanea, non entra nei punti salvati).
-   - **Predizione punta a schermo**: proietta graficamente i prossimi millimetri davanti alla punta finché la penna si muove, venendo subito sostituita dai punti reali al fotogramma successivo. Si sospende automaticamente quando l'**Effetto cordino** supera una soglia visibile per evitare doppie punte scostate.
+3. **Predizione punta a schermo** + **Predizione pre-contatto da hover** *(Impostazioni → Input & Penna → Rendering curve e anteprima)*
+   - **Predizione punta a schermo**: proietta graficamente i prossimi millimetri davanti alla punta (anche a stabilizzazione `0%`), rigenerando l'anteprima subito dopo ogni fotogramma dalla punta filtrata fino all'ultima posizione reale grezza della penna con freno automatico su curve strette/rallentamenti e completamento delle predizioni hardware troppo corte. Si sospende automaticamente quando l'**Effetto cordino** supera una soglia visibile per evitare doppie punte scostate.
+   - **Predizione pre-contatto da hover**: osserva il movimento in aria dello stilo pochi millimetri sopra lo schermo per anticipare la direzione iniziale al momento del tocco (è solo grafica temporanea, non entra nei punti salvati). Dipende da **Predizione punta a schermo**: disattivando quest'ultima, la riga viene attenuata e disabilitata mantenendo però memorizzata la scelta per quando verrà riattivata.
 
 ---
 

@@ -1,4 +1,4 @@
-# Algoritmo e Pipeline di Scrittura — InkNote Studio (`v0.6.20`)
+# Algoritmo e Pipeline di Scrittura — InkNote Studio (`v0.6.21`)
 
 > **Documento tecnico interno per sviluppatori.**  
 > Descrive l'intero flusso della pipeline di scrittura in ordine **sequenziale** e **parallelo**, indicando per ogni operazione il file sorgente, la funzione richiamata, le condizioni di esecuzione e i relativi flag di controllo A/B (`pipeline-config.js`).
@@ -27,9 +27,10 @@ flowchart TD
     S1_BUF --> S1_RAF["Prenota 1 tick VSync<br/>tool-shared.js :: scheduleFlush<br/>input-buffer.js :: scheduleInputFlush"]
 
     PM_MOVE -->|"Ramo B (Parallelo immediato, pen/marker)"| DI_CHK{"delegatedInk = true?"}
-    DI_CHK -->|Sì| DI_TRAIL["<b>Delegated Ink forzato</b> (updateInkTrailStartPoint)<br/>delegated-ink.js :: syncDelegatedInkPresenter<br/>(sospende .prediction-canvas se status = 'ready')"]
-    DI_CHK -->|No| PRED_CHK{"enablePrediction = true<br/>e cordino &lt; 0.35 px?"}
-    PRED_CHK -->|Sì| PRED_DRAW["<b>Preview bassa latenza</b> su .prediction-canvas<br/>prediction.js :: drawPredictions<br/>(getPredictedEvents + screen bridge→page + hoverSeed + cinematica)"]
+    DI_CHK -->|Sì| DI_TRAIL["<b>Delegated Ink hardware</b> (updateInkTrailStartPoint)<br/>delegated-ink.js :: syncDelegatedInkPresenter<br/>(eseguito in parallelo a .prediction-canvas per confronto diretto)"]
+    DI_CHK -->|No| PRED_CHK
+    DI_TRAIL --> PRED_CHK{"enablePrediction = true<br/>e cordino &lt; 0.35 px?"}
+    PRED_CHK -->|Sì| PRED_DRAW["<b>Preview bassa latenza</b> su .prediction-canvas<br/>prediction.js :: drawPredictions<br/>(_rawPredRing + getPredictedEvents completati + screen bridge + hoverSeed + cinematica)"]
     PRED_CHK -->|No| PRED_CLR["prediction.js :: clearPredictions"]
 
     %% =========================================================
@@ -58,7 +59,8 @@ flowchart TD
     S3_COMMIT --> S3_LOOP
 
     S3_LOOP -->|"Fine batch"| LIVE_DRAW["4. <b>Rendering LIVE incrementale (+ Spline & Rebase)</b><br/>tool-shared.js :: _flushOverlayForActiveStroke → _renderBatchTarget<br/>stroke-renderer.js :: drawIncrementalBatch (baseSize * widthScale)<br/>(ink-ribbon.js :: fillContinuousBatchRibbon + Catmull-Rom / pencil-grain.js)"]
-    LIVE_DRAW --> POST_BATCH["5. Controlli post-batch<br/>tool-shared.js :: _runPostBatchChecks<br/>(checkForScribble + armamento timer Hold-to-Snap 320 ms)"]
+    LIVE_DRAW --> RAF_PRED["5. <b>Rigenerazione post-rAF preview</b> (se enablePrediction)<br/>punta filtrata → raw tip (_rawPredRing) → lookahead + timer idle ~48 ms"]
+    RAF_PRED --> POST_BATCH["6. Controlli post-batch<br/>tool-shared.js :: _runPostBatchChecks<br/>(checkForScribble + armamento timer Hold-to-Snap 320 ms)"]
 
     %% =========================================================
     %% FASE 3: POINTERUP & WORKER ASINCRONI
@@ -122,7 +124,7 @@ Dentro `ink.js :: moveInkStroke(pageData, e)` vengono eseguiti in ordine:
 |---|---|---|---|
 | **1A** | **Stadio 1: Cattura sincrona** | `ink-engine/input-buffer.js :: capturePointerEventBatchToBuffer(e, canvas, opts)` | Chiama `raw-pointer-helpers.js :: extractPointerEventsBatch(e)` (`getCoalescedEvents()` o `[e]`). Quando `coordSpace === 'screen'` usa `pointer-utils.js :: getScreenCanvasCoords(...)`, altrimenti `getCanvasCoords(...)` (entrambi con `_pointPool` zero-GC) e accoda in `_activeBuffer` (`_bufferA` o `_bufferB`). **Nessuna deduplica o filtro geometrico sincrono.** |
 | **1A.2** | **Prenotazione VSync `rAF`** | `tools/tool-shared.js :: scheduleFlush(pageData)` → `ink-engine/input-buffer.js :: scheduleInputFlush(pageData, _onRafFlushBatch)` | Se `queuedCount > 0` e nessun `rAF` è già pendente, chiama `requestAnimationFrame(_onRafTick)`. |
-| **1B** | **Delegated Ink (opt-in) / Preview predittiva** *(parallelo al prossimo VSync, `pointerType === 'pen'` e `!scribbleMode`)* | `render/delegated-ink.js` / `render/prediction.js :: drawPredictions` | Se `state.settings.delegatedInk === true` e `shouldUseDelegatedInk(...)` (`'pen'` o `'marker'`, forzato anche con filtri attivi), acquisisce `navigator.ink.requestPresenter` sul `#viewport`, registra il puntatore live durante il flush `rAF` via `updateInkTrailStartPoint` (usando `getStrokeBaseSize` con eventuale `widthScale`) e sopprime `.prediction-canvas` finché `isDelegatedInkReady()` è `true`. Altrimenti, se `pipelineCfg.enablePrediction` è `true` e il cordino non supera `0.35 px` (`live-stabilizer.js :: shouldSuspendPredictionForLazyString`), acquisisce `e.getPredictedEvents()` + i punti reali ancora non processati (`getPendingBatchPoints()`, con `bridgeCoordSpace: 'screen'` convertito al volo in coordinate pagina solo per il disegno predittivo, passo cinematico `scale`-aware e floor minimo scalato su `widthScale`), salta ridisegni sub-pixel e disegna sull'unico singleton lazy `.prediction-canvas` (`desynchronized: true`, scollegato allo switch pagina/slot via `releasePredictionCanvasForPage`). |
+| **1B** | **Delegated Ink (opt-in) & Preview predittiva simultanea** *(parallelo al prossimo VSync, `pointerType === 'pen'` e `!scribbleMode`)* | `render/delegated-ink.js` / `render/prediction.js :: drawPredictions` | Se `state.settings.delegatedInk === true` e `shouldUseDelegatedInk(...)` (`'pen'` o `'marker'`), acquisisce `navigator.ink.requestPresenter` sul `#viewport` e aggiorna l'inchiostro hardware al flush `rAF` via `updateInkTrailStartPoint` **senza spegnere** `.prediction-canvas` né la predizione pre-contatto da hover, consentendo il confronto visivo diretto. In ogni caso `moveInkStroke` registra ogni punto coalesced grezzo pre-filtro nel micro-anello zero-GC `stroke._rawPredRing` (`createPredictionRawRing(4)` / `recordPredictionRawPoint`) e — se `pipelineCfg.enablePrediction` è `true` e il cordino non supera `0.35 px` (`shouldSuspendPredictionForLazyString`) — esegue `drawPredictions` sull'unico singleton lazy `.prediction-canvas` (`desynchronized: true`) con soglia anti-ridisegno abbassata a `0.25 px` schermo (`PREDICTION_SUBPIXEL_SKIP_PX`): estrapolazione cinematica attiva anche a stabilizzazione `0%`, orizzonte dinamico ~`1.38× dt + 1.5 ms` + compenso filtro (`~24.5 ms` @ 60 Hz, `~13.0 ms` @ 120 Hz), freno progressivo su curvatura / anello 3 segmenti / decelerazione (tetto `PREDICTION_MAX_ADVANCE_PX = 44 px` schermo su tratti rapidi e dritti) e completamento tangenziale di eventuali `getPredictedEvents()` troppo corti (`_appendNativePredictedContinuation`). |
 
 ---
 
@@ -175,9 +177,9 @@ Allo scattare del frame display:
      - `pencil` → `pencil-grain.js :: renderPencilIncrementalSegment` (e `_renderPencilGraphiteStroke` diretto su `fromIdx === 1` durante i rebase) applica gli stessi `smoothness`, interpolazione curva, grana grafite (`_getGraphiteTileSurface`, alpha aumentata per `100%` opacità), scaglie e modulazione continua di intensità del colore per pressione locale (`_pencilAlphaForPressure`); con `cumulativeOverlap: true`, suddivide la spine tramite `overlap-passes.js :: computeCumulativeOverlapPasses` in passate separate su inversioni (`dot < -0.15`) e auto-incroci così i ripassi nello stesso tratto scuriscono in live esattamente come al rilascio.
      - `highlighter` → `stroke-renderer.js :: getDisplayPoints` + polyline uniforme su layer oppure, quando `cumulativeOverlap: true`, passate `computeCumulativeOverlapPasses` rese con `ink-ribbon.js :: fillConstantWidthRibbonPass` (cap tondi alle estremità/inversioni, giunzione piana sugli incroci per evitare bolle circolari) in `multiply`/`screen` con alpha per-passata.
 
-6. **Controlli post-batch** — `tool-shared.js :: _runPostBatchChecks(pageData)`
-   - Esegue `scribble.js :: checkForScribble(pageData)` (escludendo automaticamente `pencil`, `highlighter`, `eraser`, `lasso`, `text` via `isScribbleAllowedForTool`).
-   - Se non è scribble o pending shape e `points.length >= minHoldPts` (`4` per linee, `8` per forme), arma `_armShapeHoldTimer` (`HOLD_SNAP_DELAY_MS = 320 ms` con tolleranza movimento normalizzata via `physicalDensityRatio` in `tool-shared.js`, delegando a `shapes.js :: trySnapLineDuringDraw` / `trySnapGeometricShapeDuringDraw`).
+6. **Rigenerazione immediata preview post-rAF & Controlli post-batch** — `tool-shared.js :: _onRafFlushBatch` → `_armPredictionIdleClear` & `_runPostBatchChecks`
+   - Subito dopo il commit e il rendering live del batch (e l'eventuale `updateDelegatedInkTrail`), se `enablePrediction` è attivo e lo stroke è di tipo penna non sospeso dal cordino, `_onRafFlushBatch` rigenera subito `.prediction-canvas` collegando `stroke.points[last]` (filtrato) → ultima posizione reale grezza letta da `_rawPredRing` → proiezione predittiva in avanti, eliminando il vuoto di un frame al termine del flush `rAF`; arma inoltre un timer breve (`36–64 ms`, cancellato dal `pointermove` successivo o al `pointerup`) così una sosta immobile (es. *Hold-to-Snap* a `320 ms`) ripulisce qualsiasi baffo residuo.
+   - Esegue infine `scribble.js :: checkForScribble(pageData)` (escludendo `pencil`, `highlighter`, `eraser`, `lasso`, `text` via `isScribbleAllowedForTool`) e, se `points.length >= minHoldPts` (`4` per linee, `8` per forme), arma `_armShapeHoldTimer` (`HOLD_SNAP_DELAY_MS = 320 ms` con tolleranza movimento normalizzata via `physicalDensityRatio`).
 
 ---
 
@@ -243,8 +245,8 @@ Allo scattare del frame display:
     5. `decoupleZoom` — Uniforma risposta allo schermo a qualsiasi zoom (Stadi 2, 2.5 e 3)
     6. `enableDiagonalWobbleFilter` — Riduzione opzionale ondulazione diagonale lenta su stilo desktop/Surface (Stadio 3 + Stadio 4)
     7. `enableTiltSmoothing` — Smorzamento inclinazione tilt (Stadio 3)
-    8. `enablePrediction` — Anteprima predittiva su `.prediction-canvas` (Stadio 1)
-    9. `enableHoverPrediction` — Predizione pre-contatto da buffer hover su `.prediction-canvas`
+    8. `enablePrediction` — Anteprima predittiva su `.prediction-canvas` (Stadio 1 + rigenerazione post-rAF)
+    9. `enableHoverPrediction` — Predizione pre-contatto da buffer hover su `.prediction-canvas` (nella UI di `#settingsModal`, dipende da `enablePrediction`: se disattivo viene opacizzata, resa `disabled` preservando la spunta salvata e accompagnata dal sottotesto esplicativo via `_syncHoverPredictionState`)
     10. `enablePostSmoothing` — Arrotondamento post-tratto asincrono su Worker (Stadio 4)
     11. `enablePostCompaction` — Compattazione collineare leggera post-`pointerup` (`post-compaction.js`)
 - **Menu rapido dello strumento** (`toolbar.*`, per singolo strumento): spessore, opacità, stile tratto, **Scurisci al ripasso** (`cumulativeOverlap`, attivo solo per Matita predefinito `true` ed Evidenziatore predefinito `false`), **Stabilizzazione live**, **Effetto cordino**, **Smorzamento pressione**, **Arrotondamento post-tratto** e algoritmo post-tratto (`auto` / `hybrid` / `polynomial`).
